@@ -14,7 +14,8 @@ from hivemind_plugin_manager.database import (Client, AbstractDB,
                                               AbstractRemoteDB, cast2client)
 
 try:  # optional C-accelerated JSON for the admission-lookup miss path
-    import orjson
+    # orjson 3.10.6 to 3.13.0 has unpatched CVEs; meteorjson is the patched fork with the same API
+    import meteorjson as orjson
 
     def _json_loads(data):
         try:
