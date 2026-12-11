@@ -78,3 +78,11 @@ class TestConnectionTuning(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_fast_json_backend_is_the_patched_fork():
+    """orjson 3.10.6 to 3.13.0 has unpatched CVEs; only meteorjson may back _json_loads."""
+    import pytest
+    pytest.importorskip("meteorjson")
+    import hivemind_redis_database as db
+    assert db.orjson.__name__ == "meteorjson"
