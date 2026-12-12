@@ -42,7 +42,7 @@ hivemind-redis-migrate-cluster = "hivemind_redis_database.migration:main"
 
 [project.optional-dependencies]
 fast = [
-    "orjson>=3.9",
+    "meteorjson>=3.13.0",
 ]
 test = [
     "pytest>=7.0",
