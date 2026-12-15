@@ -39,7 +39,7 @@ pip install hivemind-redis-database
 
 Compatibility:
 
-- Python 3.10+
+- Python 3.11+
 - Redis for single-instance mode
 - Redis Cluster for cluster mode
 - Redis Stack, or Redis with the RediSearch module loaded, for advanced search
