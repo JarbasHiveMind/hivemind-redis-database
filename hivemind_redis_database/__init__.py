@@ -1433,13 +1433,17 @@ class RedisDB(AbstractRemoteDB):
 
     def __iter__(self) -> Iterable['Client']:
         """
-        Iterate over all clients in Redis.
+        Iterate over all clients in Redis, revoked clients included.
+
+        A copy to another backend needs every record: hivemind-core takes the
+        next ``client_id`` from the number of records. Lookups never return a
+        revoked client.
 
         Returns:
             An iterator over the clients in the database.
         """
         for batch in self._iter_key_batches(self.redis.scan_iter(self._scan_pattern("client"), count=100)):
-            for client in self._load_clients(batch):
+            for client in self._load_clients(batch, include_revoked=True):
                 yield client
 
     def __del__(self):

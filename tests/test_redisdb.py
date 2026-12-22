@@ -634,7 +634,7 @@ class RedisDBTests(unittest.TestCase):
 
         self.assertFalse(db.add_item(Client(client_id=7, api_key="fresh-key", name="fresh")))
 
-    def test_iter_skips_revoked_and_in_progress_records(self):
+    def test_iter_gives_revoked_and_skips_in_progress_records(self):
         redis_client = FakeRedis()
         db = self.build_db(redis_client)
 
@@ -649,7 +649,8 @@ class RedisDBTests(unittest.TestCase):
 
         clients = list(db)
 
-        self.assertEqual([(client.client_id, client.api_key) for client in clients], [(1, "active-key")])
+        self.assertEqual([(client.client_id, client.api_key) for client in clients],
+                         [(1, "active-key"), (2, "revoked")])
         self.assertGreaterEqual(len(redis_client.mget_calls), 1)
 
     def test_sync_rebuilds_indexes_counters_and_removes_stale_markers(self):
