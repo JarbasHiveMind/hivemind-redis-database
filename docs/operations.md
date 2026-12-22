@@ -1,63 +1,75 @@
-# Operations
+# Operate the Redis database
+<!-- agent-hint
+covers: how to back up, repair, move and troubleshoot the Redis store
+source: hivemind_redis_database/__init__.py, hivemind_redis_database/migration.py, pyproject.toml
+generated: no
+verify: python3 -c 'import re,sys,json; import fakeredis,redis; S=fakeredis.FakeServer(); redis.StrictRedis=lambda *a,**k: fakeredis.FakeStrictRedis(server=S,decode_responses=True); t=open(sys.argv[1]).read(); [json.loads(b) for b in re.findall(r"^```json\n(.*?)^```",t,re.S|re.M)]; [exec(c,{}) for c in re.findall(r"^```python\n(.*?)^```",t,re.S|re.M)]' docs/operations.md
+see: cluster_consistency.md
+-->
 
-## Backup
+This page covers the daily work on the records in Redis. The records hold passwords in plain text, so protect the server and its snapshots.
 
-The `hivemind-redis-migrate-cluster` CLI tool copies records between Redis
-namespaces and works for manual exports too. For a full snapshot, use
-standard Redis persistence tools:
+## Look at the records
+
+`hivemind-core list-clients` shows the active clients with their access keys and passwords.
+
+## Back up and restore
+
+Use the persistence of your Redis deployment (RDB or AOF). To start a snapshot by hand:
 
 ```bash
-# BGSAVE triggers an async RDB snapshot on the Redis server
-redis-cli -h 127.0.0.1 -p 6379 BGSAVE
-# Find the dump.rdb file location
+redis-cli BGSAVE
 redis-cli CONFIG GET dir
 ```
 
-For RDB + AOF replication or Redis Enterprise snapshots, follow your Redis
-deployment's own backup procedure.
-
-## Health check
-
-`RedisDB` exposes a `health_check()` method that pings the connection:
+## Check and repair
 
 ```python
 from hivemind_redis_database import RedisDB
+
 db = RedisDB(host="127.0.0.1", port=6379)
 assert db.health_check()
-```
-
-## Repairing inconsistency
-
-If Redis indexes drift from the authoritative hash records (for example after
-an interrupted write or a manual key deletion), run:
-
-```python
 db.sync()
 ```
 
-`sync()` scans all `<prefix>:client:<id>` hashes and rebuilds counters,
-set indexes, and RediSearch documents.
+`sync()` reads all client records and builds the indexes and counters again. Run it after an interrupted write or a change that you made to the keys by hand.
 
-## Migrating from another backend
+## Move between backends
+
+To copy a JSON store into Redis on `127.0.0.1:6379`, use hivemind-core:
+
+```bash
+hivemind-core migrate-db --to hivemind-redis-db-plugin
+```
+
+It does not change `server.json`, and it reads only the default `name` and `subfolder`. For another server or another source, use a script:
 
 ```python
-from hivemind_json_database import JsonDB  # or SQLiteDB
-from hivemind_redis_database import RedisDB
+from hivemind_plugin_manager import DatabaseFactory
 
-src = JsonDB()
-dst = RedisDB(host="127.0.0.1", port=6379)
-
+src = DatabaseFactory.create("hivemind-sqlite-db-plugin")
+dst = DatabaseFactory.create("hivemind-redis-db-plugin",
+                             host="127.0.0.1", port=6379)
 for client in src:
     dst.add_item(client)
 dst.commit()
 ```
 
-Then update `server.json` to set `database.module` to `hivemind-redis-db-plugin`.
+A copy out of Redis leaves out revoked clients. hivemind-core gives a new client the record count plus one as its `client_id`, so a later `add-client` can replace a copied client ([issue 64](https://github.com/JarbasHiveMind/hivemind-redis-database/issues/64)).
 
-## Authoring a database backend plugin
+## Revoke a client
 
-See [hivemind-sqlite-database: authoring a plugin](https://github.com/JarbasHiveMind/hivemind-sqlite-database/blob/dev/docs/operations.md#authoring-a-database-backend-plugin)
-for the `AbstractDB` contract and entry-point registration pattern.
+`hivemind-core delete-client` clears the access key, name and password, and drops the cached admission record. A running server sees the revoke at its next lookup. With `api_key_cache_ttl` above `0`, another process can accept the key until its cache entry ends.
+
+## Troubleshooting
+
+| Symptom | Cause and action |
+| :--- | :--- |
+| `ConnectionError` at start | Redis does not answer. Check `host`, `port`, the password and TLS. |
+| `ValueError` at start | A setting is out of range. The message names it. |
+| A log warning about cluster legacy mode | The cluster has no `cluster_hash_tag`. Read [Cluster](cluster_consistency.md). |
+| `RuntimeError: Database schema version ... is newer` | A later hivemind-plugin-manager wrote the records. Upgrade the packages. |
+| `KeyError: 'hivemind-redis-db-plugin' not found` | The package is not installed in the environment that runs hivemind-core. |
 
 ---
-[← Cluster Consistency](cluster_consistency.md) · [Home](../README.md)
+[← Configuration](configuration.md) · [Home](index.md) · [Cluster →](cluster_consistency.md)
