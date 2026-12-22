@@ -946,21 +946,19 @@ class RedisDB(AbstractRemoteDB):
             data = json.loads(client_data)
             old_name = data.get('name', '')
             old_api_key = data.get('api_key', '')
-            if not isinstance(data.get("metadata"), dict):
-                data["metadata"] = {}
 
-            # Revoke credentials
-            data['name'] = ""
-            data['api_key'] = "revoked"
-            data['password'] = None
+            # Keep only the id, which must not be used again. This is the
+            # record that AbstractDB.delete_item writes for other backends.
+            revoked = Client(client_id=int(client_id),
+                             api_key="revoked").serialize()
 
             if self._legacy_cluster_mode():
-                self.redis.set(item_key, json.dumps(data))
+                self.redis.set(item_key, revoked)
                 LOG.info(f"Successfully revoked client '{client_id}' in legacy cluster mode")
                 return True
 
             p = self._pipeline()
-            p.set(item_key, json.dumps(data))
+            p.set(item_key, revoked)
 
             # Update indices
             p.srem(self._name_index_key(old_name), client_id)
@@ -1014,6 +1012,10 @@ class RedisDB(AbstractRemoteDB):
         """
         if isinstance(client_data, str):
             client_data = _json_loads(client_data)
+        if client_data.get("api_key") == "revoked":
+            # A record revoked by an earlier release still has its grants,
+            # and hivemind-core reads the grants of a connected client here.
+            return Client(client_id=client_data["client_id"], api_key="revoked")
         if isinstance(client_data, dict) and "metadata" in client_data \
                 and not isinstance(client_data["metadata"], dict):
             client_data = dict(client_data)

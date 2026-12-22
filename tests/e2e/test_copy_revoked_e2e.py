@@ -66,3 +66,20 @@ def test_iteration_does_not_make_a_revoked_client_known(source):
         assert source.search_by_value("api_key", key) == []
     assert source.search_by_value("name", "a") == []
     assert source.get_client_by_api_key("key-b").client_id == 2
+
+
+def test_grants_of_a_record_revoked_by_an_earlier_release_are_not_copied(source):
+    """Earlier releases left the grants and the key material in the record."""
+    source.redis.set(source._client_key(1), Client(
+        client_id=1, api_key="revoked", is_admin=True,
+        allowed_types=["speak"], metadata={"noise_psk": "00"}).serialize())
+    result = CliRunner().invoke(
+        hmcore_cmds, ["migrate-db", "--from", REDIS, "--to", SQLITE])
+    assert result.exit_code == 0, result.output
+
+    for db in (source, ClientDatabase(config={"module": SQLITE})):
+        record = db.get_client_by_id(1)
+        assert record.api_key == "revoked"
+        assert record.is_admin is False
+        assert record.allowed_types == []
+        assert record.metadata == {}
