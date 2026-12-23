@@ -45,6 +45,8 @@ hivemind-redis-migrate-cluster \
 
 The tool copies the client records and then runs `sync()` on the target.
 
+The tool opens the source namespace first, and this runs the [schema migration](architecture.md#schema-migration). In legacy cluster mode, the migration can fail with `CrossSlotTransactionError` when older records need a change. Then the tool copies no record, and a dry run fails too.
+
 The same dry run from Python:
 
 ```python
@@ -60,7 +62,7 @@ print(summary.source_namespace, "->", summary.target_namespace)
 
 | Option | Effect |
 | :--- | :--- |
-| `--config` | `server.json`, or a JSON file with the plugin settings. The file must be plain JSON, without comments. |
+| `--config` | `server.json`, or a JSON file with the plugin settings. The file must be plain JSON, without comments. Required. |
 | `--plugin-name` | Settings key to read. Default `hivemind-redis-db-plugin`. |
 | `--target-cluster-hash-tag` | Tag of the target namespace. Required. |
 | `--source-cluster-hash-tag` | Tag of the source, to move from one tag to another. |

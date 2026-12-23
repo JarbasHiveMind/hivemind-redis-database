@@ -32,7 +32,7 @@ A search by `name` or `api_key` uses RediSearch when the server has the module. 
 
 ## Schema migration
 
-The version of hivemind-plugin-manager is `2`. At start, the backend moves `intent_blacklist` and `skill_blacklist` of an older record into `metadata` and removes `message_blacklist`. It then writes `client:schema_version`. A namespace with a higher version stops the backend with a `RuntimeError`.
+The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHEMA_VERSION`). At start, the backend moves `intent_blacklist` and `skill_blacklist` of an older record into `metadata` and removes `message_blacklist`. It then writes `client:schema_version`. It writes all of these in one transaction when the redis-py client supports one. In legacy cluster mode, this transaction fails with `CrossSlotTransactionError` when the keys are in more than one hash slot, and the backend does not start. A namespace with a higher version stops the backend with a `RuntimeError`.
 
 ## Methods
 

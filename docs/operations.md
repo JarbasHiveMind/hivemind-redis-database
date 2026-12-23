@@ -73,7 +73,7 @@ hivemind-core delete-client <client id>
 
 With `hivemind-redis-database` 0.1.3a1 or later, the record keeps only the `client_id` and the access key `revoked`. All other fields go back to the `Client` defaults, so `allowed_types` and `metadata` are empty and `is_admin` is false. The backend drops the cached admission record, and a later lookup does not find the key.
 
-hivemind-core uses its copy of the record of a connected client for up to 5 seconds. At the first message after that time, version 5.4.6a1 or later reads the revoked record and closes the connection.
+hivemind-core uses its copy of the record of a connected client for up to 5 seconds. At the first message after that time, version 5.4.6a1 or later reads the revoked record and closes the connection. Version 5.4.17a1 or later also checks all connected clients every `revoke_check_interval` seconds (default `30`), so it closes a revoked client that sends nothing.
 
 With `api_key_cache_ttl` above `0`, another process can accept a connection with the key until its cache entry ends.
 
