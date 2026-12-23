@@ -1,4 +1,4 @@
-# AGENTS.md — `hivemind-redis-database`
+# AGENTS.md: `hivemind-redis-database`
 
 A client database for hivemind-core that keeps the client records in Redis or
 Redis Cluster. It implements the `AbstractRemoteDB` contract of
@@ -11,7 +11,7 @@ hivemind-plugin-manager. The entry point is `hivemind-redis-db-plugin` in the
 - `hivemind_redis_database/migration.py`: the `hivemind-redis-migrate-cluster` command.
 - `hivemind_redis_database/version.py`: written by the release workflow. Do not edit.
 - `tests/`: unit tests on fake clients. `tests/e2e/`: tests with hivemind-core.
-- `docs/`: `configuration.md`, `operations.md`, `cluster_consistency.md`, `architecture.md`.
+- `docs/`: `index.md`, `configuration.md`, `operations.md`, `cluster_consistency.md`, `architecture.md`.
 
 ## Set up and test
 
@@ -21,10 +21,11 @@ uv pip install --python .venv/bin/python --prerelease=allow -e ".[test]"
 .venv/bin/python -m pytest tests -q
 ```
 
-`tests/test_integration.py` needs a Redis server and `REDIS_TEST_MODE`,
-`REDIS_HOST` and `REDIS_PORT`. Without them it is skipped, and no CI workflow
-sets them. Say this in a pull request that changes cluster detection, RediSearch
-or the migration tool. Lint is Ruff, through `lint.yml`.
+The server tests in `tests/test_integration.py` need a Redis server,
+`REDIS_TEST_MODE`, `REDIS_HOST` and `REDIS_PORT`. Without `REDIS_TEST_MODE` they
+are skipped, and no CI workflow sets it. Say this in a pull request that
+changes cluster detection, RediSearch or the migration tool. Lint is Ruff,
+through `lint.yml`.
 
 ## Rules for the code
 
@@ -35,6 +36,10 @@ or the migration tool. Lint is Ruff, through `lint.yml`.
 - Build keys with `_key()` and its helpers. Never put an access key or a name in
   a `SCAN` pattern.
 - Legacy cluster mode has no multi-key transaction and no admission cache.
+- A revoked record keeps only its `client_id` and the key `revoked`. Iteration
+  and `len()` include it. Lookups and searches leave it out.
+- `len()` raises when it cannot read the count. A wrong `0` lets an added client
+  replace an existing one.
 - Each access field must survive serialization.
 - `sync()` is the repair path. Keep it correct when you add a derived key.
 - A regression test fails before the fix and passes after it.

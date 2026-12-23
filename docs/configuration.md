@@ -46,7 +46,7 @@ Put this block in `~/.config/hivemind-core/server.json`, then restart hivemind-c
 }
 ```
 
-The backend uses cluster mode when you give `cluster_nodes`, or when the server at `host` reports that it is a cluster. Set `cluster_hash_tag` for a new cluster. Read [Cluster](cluster_consistency.md) before you add it to a cluster that holds records.
+The backend uses cluster mode when you give `cluster_nodes`, or when the server at `host` reports that it is a cluster. Set `cluster_hash_tag` on a cluster that holds no records. Read [Cluster](cluster_consistency.md) before you add it to a cluster that holds records.
 
 ## TLS
 

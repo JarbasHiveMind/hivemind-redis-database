@@ -21,7 +21,7 @@ Do not add or change the tag on a cluster that holds records. The key names chan
 
 1. Stop all hivemind-core processes that write to the namespace.
 2. Back up Redis.
-3. Do a dry run. It copies nothing and prints the source and target namespaces:
+3. Do a dry run. It copies no record. It prints the number of records and the source and target namespaces:
 
 ```bash
 hivemind-redis-migrate-cluster \
@@ -41,7 +41,7 @@ hivemind-redis-migrate-cluster \
 
 5. Add `"cluster_hash_tag": "clients"` to `server.json`.
 6. Start hivemind-core and check `list-clients`.
-7. Keep the old keys until you are sure. To go back, remove the setting.
+7. Keep the old keys until you are sure. To go back, remove the setting. The old keys do not get the changes that you make after the copy. A client that you revoke after the copy can connect again after you go back.
 
 The tool copies the client records and then runs `sync()` on the target.
 
@@ -60,7 +60,7 @@ print(summary.source_namespace, "->", summary.target_namespace)
 
 | Option | Effect |
 | :--- | :--- |
-| `--config` | `server.json`, or a JSON file with the plugin settings. |
+| `--config` | `server.json`, or a JSON file with the plugin settings. The file must be plain JSON, without comments. |
 | `--plugin-name` | Settings key to read. Default `hivemind-redis-db-plugin`. |
 | `--target-cluster-hash-tag` | Tag of the target namespace. Required. |
 | `--source-cluster-hash-tag` | Tag of the source, to move from one tag to another. |

@@ -9,7 +9,7 @@ see: configuration.md
 
 Share the client records of several HiveMind servers in one Redis.
 
-An admission with a cached record reads one Redis key.
+A lookup by access key reads one Redis key when the admission record is in the cache.
 
 ## Quickstart
 
@@ -17,7 +17,7 @@ An admission with a cached record reads one Redis key.
 uv pip install --prerelease=allow hivemind-redis-database
 ```
 
-With a Redis server on `127.0.0.1:6379`:
+Use an empty Redis server on `127.0.0.1:6379`. The example writes the record with `client_id` 1 and replaces a record that has this id.
 
 ```python
 from hivemind_plugin_manager import DatabaseFactory
@@ -52,7 +52,6 @@ print(db.get_client_by_id(1).api_key, len(db))
 | Package | [`hivemind-json-db-plugin`](https://github.com/JarbasHiveMind/hivemind-json-db-plugin) | [`hivemind-sqlite-database`](https://github.com/JarbasHiveMind/hivemind-sqlite-database) | [`hivemind-redis-database`](https://github.com/JarbasHiveMind/hivemind-redis-database) |
 | `database.module` | `hivemind-json-db-plugin` | `hivemind-sqlite-db-plugin` | `hivemind-redis-db-plugin` |
 | Storage | one JSON file | one SQLite file | a Redis server or cluster |
-| Encryption at rest | optional, password of 16 characters | optional, SQLCipher | none in the plugin |
-| A revoke from another process reaches a running server | at its next commit or sync | at the next lookup | at the next lookup, unless the in-process cache is on |
+| Encryption at rest | optional, with a `password` setting | optional, SQLCipher with a `password` setting | none in the plugin |
 | Default in hivemind-core | only when `clients.json` exists and `clients.db` does not | yes | no |
 

@@ -26,9 +26,9 @@ All keys start with `index_prefix`, and with `{tag}` after it when `cluster_hash
 
 ## Lookups
 
-`get_client_by_id` reads one key. `get_client_by_api_key` reads the cached admission record. When there is none, it looks up the id, reads the record and writes the cache. Each write to a client drops its cached record.
+`get_client_by_id` reads one key. `get_client_by_api_key` reads the cached admission record. When there is none, it looks up the id, reads the record and writes the cache. Each add, update or revoke drops the cached record of the client. With `api_key_cache_ttl` above `0`, the process also keeps the result of a lookup in memory. Legacy cluster mode has neither cache, and it reads all records.
 
-A search by `name` or `api_key` uses RediSearch when the server has the module, and the sets when it does not. Both are exact matches. A search on another field reads all records.
+A search by `name` or `api_key` uses RediSearch when the server has the module. It uses the sets when the server has no module or RediSearch finds nothing. Both are exact matches. A search on another field reads all records, and so does each search in legacy cluster mode.
 
 ## Schema migration
 
@@ -41,12 +41,13 @@ The version of hivemind-plugin-manager is `2`. At start, the backend moves `inte
 | `add_item(client)` | Stores a record. An id that exists is updated. Returns `False` and logs on an error. |
 | `update_item(client)` | Calls `add_item`. |
 | `update_client(client)` | Changes an existing record only. |
-| `delete_item`, `remove_client(id)` | Revoke: clear the access key, name and password. The record stays. |
-| `search_by_value`, iteration | Leave out revoked clients. |
-| `get_client_by_id` | Returns a revoked record too. |
-| `len(db)` | Number of records, revoked ones included. |
-| `sync()` | Builds indexes and counters again from the records. |
-| `health_check()` | Pings the server. |
+| `delete_item(client)`, `remove_client(client_id)` | Revoke: the record keeps only the `client_id` and the access key `revoked`. |
+| `get_client_by_api_key`, `search_by_value` | Leave out revoked clients. |
+| Iteration | Gives each record, revoked ones included. |
+| `get_client_by_id`, `refresh` | Return a revoked record too. |
+| `len(db)` | Number of records, revoked ones included. Raises when the read fails. |
+| `sync()` | Builds indexes and counters again from the records. Returns `False` when it fails. |
+| `health_check()` | Pings the server. Returns `True` or `False`. |
 
 A backend of your own uses the same contract. See [Authoring a database backend plugin](https://github.com/JarbasHiveMind/hivemind-sqlite-database/blob/dev/docs/operations.md#authoring-a-database-backend-plugin).
 

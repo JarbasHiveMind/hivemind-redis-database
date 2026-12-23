@@ -11,7 +11,7 @@ This page covers the daily work on the records in Redis. The records hold passwo
 
 ## Look at the records
 
-`hivemind-core list-clients` shows the active clients with their access keys and passwords.
+`hivemind-core list-clients` shows each client with its access key and password. A revoked client has the access key `revoked`.
 
 ## Back up and restore
 
@@ -29,10 +29,10 @@ from hivemind_redis_database import RedisDB
 
 db = RedisDB(host="127.0.0.1", port=6379)
 assert db.health_check()
-db.sync()
+assert db.sync()
 ```
 
-`sync()` reads all client records and builds the indexes and counters again. Run it after an interrupted write or a change that you made to the keys by hand.
+Give `RedisDB` the settings from `server.json`, with `cluster_hash_tag` and `index_prefix` included. `sync()` reads all client records and builds the indexes and counters again. It also removes unfinished create markers and cached admission records. It returns `False` and logs the error when it fails. Run it after an interrupted write or a change that you made to the keys by hand.
 
 ## Move between backends
 
@@ -40,9 +40,14 @@ To copy a JSON store into Redis on `127.0.0.1:6379`, use hivemind-core:
 
 ```bash
 hivemind-core migrate-db --to hivemind-redis-db-plugin
+hpm set database hivemind-redis-db-plugin
 ```
 
-It does not change `server.json`, and it reads only the default `name` and `subfolder`. For another server or another source, use a script:
+`migrate-db` ignores the `database` block of `server.json`. It uses only the default `name` and `subfolder`, so it reaches Redis only on `127.0.0.1:6379` without a password. It does not change `server.json`, so the second command selects Redis.
+
+With hivemind-core 5.4.11a1 or later, the command copies nothing when the target holds a different access key under the same `client_id`. It also copies nothing when the target holds a source access key under another id. It names the ids. It keeps a target record that has the same id and access key. With `--replace`, the source wins. An access key that you revoked in the target can then work again.
+
+For another server or another source, use a script:
 
 ```python
 from hivemind_plugin_manager import DatabaseFactory
@@ -51,15 +56,26 @@ src = DatabaseFactory.create("hivemind-sqlite-db-plugin")
 dst = DatabaseFactory.create("hivemind-redis-db-plugin",
                              host="127.0.0.1", port=6379)
 for client in src:
-    dst.add_item(client)
+    if not dst.add_item(client):
+        raise SystemExit(f"client {client.client_id} was not copied")
 dst.commit()
 ```
 
-A copy out of Redis leaves out revoked clients. hivemind-core gives a new client the record count plus one as its `client_id`, so a later `add-client` can replace a copied client ([issue 64](https://github.com/JarbasHiveMind/hivemind-redis-database/issues/64)).
+The script replaces a target record that has the same `client_id`. `DatabaseFactory.create` passes only `name`, `subfolder`, `password`, `host` and `port`. For TLS, an ACL user, a database number or a cluster, build `RedisDB` with those settings.
+
+With `hivemind-redis-database` 0.1.3a1 or later, a copy out of Redis includes the records of revoked clients. Each `client_id` stays in use. This is necessary because hivemind-core gives each added client the record count plus one as its `client_id`.
 
 ## Revoke a client
 
-`hivemind-core delete-client` clears the access key, name and password, and drops the cached admission record. A running server sees the revoke at its next lookup. With `api_key_cache_ttl` above `0`, another process can accept the key until its cache entry ends.
+```bash
+hivemind-core delete-client <client id>
+```
+
+With `hivemind-redis-database` 0.1.3a1 or later, the record keeps only the `client_id` and the access key `revoked`. All other fields go back to the `Client` defaults, so `allowed_types` and `metadata` are empty and `is_admin` is false. The backend drops the cached admission record, and a later lookup does not find the key.
+
+hivemind-core uses its copy of the record of a connected client for up to 5 seconds. At the first message after that time, version 5.4.6a1 or later reads the revoked record and closes the connection.
+
+With `api_key_cache_ttl` above `0`, another process can accept a connection with the key until its cache entry ends.
 
 ## Troubleshooting
 
@@ -69,7 +85,7 @@ A copy out of Redis leaves out revoked clients. hivemind-core gives a new client
 | `ValueError` at start | A setting is out of range. The message names it. |
 | A log warning about cluster legacy mode | The cluster has no `cluster_hash_tag`. Read [Cluster](cluster_consistency.md). |
 | `RuntimeError: Database schema version ... is newer` | A later hivemind-plugin-manager wrote the records. Upgrade the packages. |
-| `KeyError: 'hivemind-redis-db-plugin' not found` | The package is not installed in the environment that runs hivemind-core. |
+| A `KeyError` with `'hivemind-redis-db-plugin' not found` | The package is not installed in the environment of hivemind-core, or it failed to import. Look for `Failed to load plugin entry point` in the log. |
 
 ---
 [← Configuration](configuration.md) · [Home](index.md) · [Cluster →](cluster_consistency.md)

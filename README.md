@@ -24,9 +24,11 @@ With a Redis server on `127.0.0.1:6379`:
 ```bash
 uv pip install --prerelease=allow hivemind-core hivemind-redis-database
 hpm set database hivemind-redis-db-plugin
-hivemind-core add-client --name kitchen --access-key kitchen-key \
-  --password "correct horse battery staple" --allow ovos.utterance.handle
+hivemind-core add-client --name kitchen \
+  --allow ovos.utterance.handle --allow recognizer_loop:utterance
 ```
+
+`add-client` prints the access key and the password for the satellite. The example grants the two topic names of an utterance, because hivemind-core admits only the exact name that a client sends.
 
 `hpm set` writes the choice to `~/.config/hivemind-core/server.json`. You can also write it by hand:
 
@@ -55,6 +57,7 @@ Restart hivemind-core after you change the backend.
 | [Operations](docs/operations.md) | Backup, repair, moves between backends and troubleshooting |
 | [Cluster](docs/cluster_consistency.md) | Transactions in Redis Cluster and the move to a hash tag |
 | [Architecture](docs/architecture.md) | Keys, lookups, caches, schema migration and methods |
+| [HiveMind community docs: database backends](https://jarbashivemind.github.io/HiveMind-community-docs/concepts/databases/) | How hivemind-core selects SQLite, JSON or Redis |
 
 ## License
 
