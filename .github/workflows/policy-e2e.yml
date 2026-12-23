@@ -13,12 +13,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
-      - run: pip install -e ".[test]"
-      # Cross-repo policy stack (published prereleases) + hivescope with db= injection
-      - run: >-
-          pip install
-          "hivescope==0.4.0a2"
-          "hivemind-core==4.3.0a2"
-          "hivemind-ovos-agent-plugin==0.2.0a1"
-          "hivemind-plugin-manager==0.6.0a1"
+      # Cross-repo policy stack lives in the [integration] extra (floors in
+      # pyproject, not pinned here) so it tracks the latest published prereleases.
+      - run: pip install --pre -e ".[integration]"
+      # the test module skips when one of these is missing; fail here instead
+      - run: python -c "import hivemind_core.policy, hivemind_ovos_agent_plugin, hivescope, fakeredis, hivemind_redis_database; print(hivemind_redis_database.__file__)"
       - run: pytest tests/e2e/test_policy_migration_e2e.py -q -p no:cacheprovider

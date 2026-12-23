@@ -50,6 +50,14 @@ test = [
     "hivescope>=0.5.2a1",
     "hivemind-plugin-manager>=0.7.1a1",
 ]
+integration = [
+    "pytest>=7.0",
+    "fakeredis>=2.0",
+    "hivescope>=0.8.14a1",
+    "hivemind-core>=5.4.1a1",
+    "hivemind-ovos-agent-plugin>=0.5.5a2",
+    "hivemind-plugin-manager>=0.11.2a2",
+]
 
 [tool.setuptools.packages.find]
 exclude = ["tests", "tests.*"]

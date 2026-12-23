@@ -27,7 +27,8 @@ Key operational points:
 - it uses RediSearch when the module is available, and falls back to normal
   Redis indexing when it is not
 - it keeps exact-match search semantics whether or not RediSearch is enabled
-- it hides revoked clients from iteration and search results
+- it leaves revoked clients out of lookups and search results; iteration gives
+  them, so a copy keeps every client id
 - it exposes `sync()` to rebuild counters, set indexes, and search hashes after
   interrupted writes or manual Redis changes
 
@@ -181,8 +182,9 @@ there. This backend accepts it, but does not use it for Redis namespacing.
   for correctness.
 - Search stays exact-match. RediSearch works as an accelerator, not as fuzzy
   search.
-- Revoked clients are excluded from iteration and search results, so HiveMind
-  admin flows only see active clients.
+- Lookups and searches leave out revoked clients. Iteration gives them, so
+  `hivemind-core list-clients` and `export-clients` show them with the access
+  key `revoked`.
 - `sync()` repairs drift by rebuilding counters, Redis set indexes, and
   RediSearch hash documents from stored client records.
 
