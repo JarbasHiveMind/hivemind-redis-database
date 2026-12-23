@@ -9,6 +9,7 @@ from unittest import mock
 
 import fakeredis
 import pytest
+import redis
 from click.testing import CliRunner
 from hivemind_core.database import ClientDatabase
 from hivemind_core.scripts import hmcore_cmds
@@ -83,3 +84,27 @@ def test_grants_of_a_record_revoked_by_an_earlier_release_are_not_copied(source)
         assert record.is_admin is False
         assert record.allowed_types == []
         assert record.metadata == {}
+
+
+@pytest.mark.parametrize("fault", ["connection lost", "counter missing"])
+def test_add_client_does_not_reuse_an_id_when_the_count_is_unknown(
+        source, monkeypatch, fault):
+    before = {c.client_id: c.api_key for c in source}
+    db = ClientDatabase(config={"module": REDIS})
+    if fault == "counter missing":
+        source.redis.delete(source._counter_key())
+        assert db.add_client("d", "key-d")
+        assert {c.client_id: c.api_key for c in source} == {**before, 4: "key-d"}
+        return
+
+    def lost(*args, **kwargs):
+        raise redis.ConnectionError("Connection lost")
+
+    # only the count fails, and Redis answers again for the write
+    get = db.db.redis.get
+    monkeypatch.setattr(db.db.redis, "get", lambda key, *a: (
+        lost() if key == db.db._counter_key() else get(key, *a)))
+    monkeypatch.setattr(db.db, "_count_client_records", lost)
+    with pytest.raises(redis.ConnectionError):
+        db.add_client("d", "key-d")
+    assert {c.client_id: c.api_key for c in source} == before

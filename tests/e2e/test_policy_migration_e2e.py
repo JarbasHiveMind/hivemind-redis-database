@@ -148,6 +148,12 @@ def test_migrated_skill_blacklist_reaches_session():
 
         _seed_legacy_blacklist(cdb.db, key, ["skill-weather"])
         cdb.db.migrate(from_version=1)
+        # the read path folds a legacy key too, so look at the stored record
+        stored = [r for r in (json.loads(raw) for _, raw in
+                              _iter_client_records_safely(cdb.db))
+                  if r["api_key"] == key]
+        assert [r.get("skill_blacklist") for r in stored] == [None]
+        assert stored[0]["metadata"]["skill_blacklist"] == ["skill-weather"]
         _reset_resolution_cache(m.hm_protocol)
 
         seen = []

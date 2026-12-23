@@ -1414,24 +1414,30 @@ class RedisDB(AbstractRemoteDB):
 
         Returns:
             The number of clients in the database.
+
+        Raises:
+            redis.RedisError: the read failed. hivemind-core takes the next
+                ``client_id`` from this number, and ``0`` would replace a
+                client.
         """
         if self._legacy_cluster_mode():
             try:
                 return self._count_client_records()
             except Exception as e:
-                LOG.warning(f"Failed to count client records in legacy cluster mode: {e}")
-                return 0
+                LOG.error(f"Failed to count client records in legacy cluster mode: {e}")
+                raise
 
         counter_key = self._counter_key()
         try:
             count = self.redis.get(counter_key)
             if count is not None:
                 return int(count)
-            self.redis.setnx(counter_key, 0)
-            return 0
+            count = self._count_client_records()
+            self.redis.setnx(counter_key, count)
+            return count
         except Exception as e:
-            LOG.warning(f"Failed to get client count from counter: {e}")
-            return 0
+            LOG.error(f"Failed to get client count from counter: {e}")
+            raise
 
     def __iter__(self) -> Iterable['Client']:
         """
