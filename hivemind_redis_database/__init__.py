@@ -207,10 +207,6 @@ class RedisDB(AbstractRemoteDB):
             LOG.info("Single Redis instance detected, using standard client")
             self.redis = self._create_single_connection()
 
-        counter_key = self._counter_key()
-        if self.redis.setnx(counter_key, 0):
-            LOG.debug(f"Initialized client counter to 0 for {self.index_prefix}")
-
         self.redisearch_available = self._check_redisearch_availability()
         if self.redisearch_available:
             self._setup_redisearch_index()
@@ -887,6 +883,9 @@ class RedisDB(AbstractRemoteDB):
                 LOG.debug(f"Successfully added client '{client.client_id}' in legacy cluster mode")
                 return True
 
+            # Sets a missing counter from the records: incr would start at 0
+            len(self)
+
             # Use pipeline for atomic operations
             p = self._pipeline()
             p.set(item_key, serialized_client)
@@ -946,21 +945,19 @@ class RedisDB(AbstractRemoteDB):
             data = json.loads(client_data)
             old_name = data.get('name', '')
             old_api_key = data.get('api_key', '')
-            if not isinstance(data.get("metadata"), dict):
-                data["metadata"] = {}
 
-            # Revoke credentials
-            data['name'] = ""
-            data['api_key'] = "revoked"
-            data['password'] = None
+            # Keep only the id, which must not be used again. This is the
+            # record that AbstractDB.delete_item writes for other backends.
+            revoked = Client(client_id=int(client_id),
+                             api_key="revoked").serialize()
 
             if self._legacy_cluster_mode():
-                self.redis.set(item_key, json.dumps(data))
+                self.redis.set(item_key, revoked)
                 LOG.info(f"Successfully revoked client '{client_id}' in legacy cluster mode")
                 return True
 
             p = self._pipeline()
-            p.set(item_key, json.dumps(data))
+            p.set(item_key, revoked)
 
             # Update indices
             p.srem(self._name_index_key(old_name), client_id)
@@ -1014,6 +1011,10 @@ class RedisDB(AbstractRemoteDB):
         """
         if isinstance(client_data, str):
             client_data = _json_loads(client_data)
+        if client_data.get("api_key") == "revoked":
+            # A record revoked by an earlier release still has its grants,
+            # and hivemind-core reads the grants of a connected client here.
+            return Client(client_id=client_data["client_id"], api_key="revoked")
         if isinstance(client_data, dict) and "metadata" in client_data \
                 and not isinstance(client_data["metadata"], dict):
             client_data = dict(client_data)
@@ -1412,34 +1413,44 @@ class RedisDB(AbstractRemoteDB):
 
         Returns:
             The number of clients in the database.
+
+        Raises:
+            redis.RedisError: the read failed. hivemind-core takes the next
+                ``client_id`` from this number, and ``0`` would replace a
+                client.
         """
         if self._legacy_cluster_mode():
             try:
                 return self._count_client_records()
             except Exception as e:
-                LOG.warning(f"Failed to count client records in legacy cluster mode: {e}")
-                return 0
+                LOG.error(f"Failed to count client records in legacy cluster mode: {e}")
+                raise
 
         counter_key = self._counter_key()
         try:
             count = self.redis.get(counter_key)
             if count is not None:
                 return int(count)
-            self.redis.setnx(counter_key, 0)
-            return 0
+            count = self._count_client_records()
+            self.redis.setnx(counter_key, count)
+            return count
         except Exception as e:
-            LOG.warning(f"Failed to get client count from counter: {e}")
-            return 0
+            LOG.error(f"Failed to get client count from counter: {e}")
+            raise
 
     def __iter__(self) -> Iterable['Client']:
         """
-        Iterate over all clients in Redis.
+        Iterate over all clients in Redis, revoked clients included.
+
+        A copy to another backend needs every record: hivemind-core takes the
+        next ``client_id`` from the number of records. Lookups never return a
+        revoked client.
 
         Returns:
             An iterator over the clients in the database.
         """
         for batch in self._iter_key_batches(self.redis.scan_iter(self._scan_pattern("client"), count=100)):
-            for client in self._load_clients(batch):
+            for client in self._load_clients(batch, include_revoked=True):
                 yield client
 
     def __del__(self):

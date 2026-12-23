@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3a1](https://github.com/JarbasHiveMind/hivemind-redis-database/tree/0.1.3a1) (2026-12-23)
+
+[Full Changelog](https://github.com/JarbasHiveMind/hivemind-redis-database/compare/0.1.2a1...0.1.3a1)
+
+**Merged pull requests:**
+
+- fix: revoked clients keep no grants, and a copy keeps every id [\#66](https://github.com/JarbasHiveMind/hivemind-redis-database/pull/66) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.2a1](https://github.com/JarbasHiveMind/hivemind-redis-database/tree/0.1.2a1) (2026-12-12)
 
 [Full Changelog](https://github.com/JarbasHiveMind/hivemind-redis-database/compare/0.1.1a9...0.1.2a1)

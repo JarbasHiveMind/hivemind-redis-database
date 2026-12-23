@@ -464,22 +464,27 @@ class RedisDBTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].metadata, {})
 
-    def test_client_metadata_survives_revoke(self):
+    def test_revoke_keeps_only_the_id(self):
         redis_client = FakeRedis()
         db = self.build_db(redis_client)
         client = make_client(
             client_id=1,
             api_key="alpha-key",
             name="alpha",
+            is_admin=True,
+            allowed_types=["speak"],
             metadata={"owner_id": "owner-123"},
         )
         self.assertTrue(db.add_item(client))
 
         self.assertTrue(db.remove_client("1"))
 
-        stored = Client.deserialize(redis_client.get("client:client:1"))
-        self.assertEqual(stored.api_key, "revoked")
-        self.assertEqual(stored.metadata, {"owner_id": "owner-123"})
+        stored = json.loads(redis_client.get("client:client:1"))
+        self.assertEqual(stored, {
+            "client_id": 1, "api_key": "revoked", "name": "",
+            "description": "", "is_admin": False, "last_seen": -1,
+            "allowed_types": [], "password": None, "can_broadcast": True,
+            "can_escalate": True, "can_propagate": True, "metadata": {}})
 
     def test_client_metadata_updated_via_update_client(self):
         redis_client = FakeRedis()
@@ -634,7 +639,7 @@ class RedisDBTests(unittest.TestCase):
 
         self.assertFalse(db.add_item(Client(client_id=7, api_key="fresh-key", name="fresh")))
 
-    def test_iter_skips_revoked_and_in_progress_records(self):
+    def test_iter_gives_revoked_and_skips_in_progress_records(self):
         redis_client = FakeRedis()
         db = self.build_db(redis_client)
 
@@ -649,7 +654,8 @@ class RedisDBTests(unittest.TestCase):
 
         clients = list(db)
 
-        self.assertEqual([(client.client_id, client.api_key) for client in clients], [(1, "active-key")])
+        self.assertEqual([(client.client_id, client.api_key) for client in clients],
+                         [(1, "active-key"), (2, "revoked")])
         self.assertGreaterEqual(len(redis_client.mget_calls), 1)
 
     def test_sync_rebuilds_indexes_counters_and_removes_stale_markers(self):
