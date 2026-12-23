@@ -207,10 +207,6 @@ class RedisDB(AbstractRemoteDB):
             LOG.info("Single Redis instance detected, using standard client")
             self.redis = self._create_single_connection()
 
-        counter_key = self._counter_key()
-        if self.redis.setnx(counter_key, 0):
-            LOG.debug(f"Initialized client counter to 0 for {self.index_prefix}")
-
         self.redisearch_available = self._check_redisearch_availability()
         if self.redisearch_available:
             self._setup_redisearch_index()
@@ -886,6 +882,9 @@ class RedisDB(AbstractRemoteDB):
                 self.redis.set(item_key, serialized_client)
                 LOG.debug(f"Successfully added client '{client.client_id}' in legacy cluster mode")
                 return True
+
+            # Sets a missing counter from the records: incr would start at 0
+            len(self)
 
             # Use pipeline for atomic operations
             p = self._pipeline()

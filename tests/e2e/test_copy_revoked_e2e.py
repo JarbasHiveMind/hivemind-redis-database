@@ -90,9 +90,10 @@ def test_grants_of_a_record_revoked_by_an_earlier_release_are_not_copied(source)
 def test_add_client_does_not_reuse_an_id_when_the_count_is_unknown(
         source, monkeypatch, fault):
     before = {c.client_id: c.api_key for c in source}
-    db = ClientDatabase(config={"module": REDIS})
     if fault == "counter missing":
         source.redis.delete(source._counter_key())
+    db = ClientDatabase(config={"module": REDIS})
+    if fault == "counter missing":
         assert db.add_client("d", "key-d")
         assert {c.client_id: c.api_key for c in source} == {**before, 4: "key-d"}
         return
@@ -108,3 +109,20 @@ def test_add_client_does_not_reuse_an_id_when_the_count_is_unknown(
     with pytest.raises(redis.ConnectionError):
         db.add_client("d", "key-d")
     assert {c.client_id: c.api_key for c in source} == before
+
+
+def test_add_item_counts_the_records_when_the_counter_is_missing(source):
+    """migrate-db adds the clients of the source without a call to len()."""
+    source.redis.delete(source._counter_key())
+    db = ClientDatabase(config={"module": REDIS})
+    assert db.db.add_item(Client(client_id=4, api_key="key-d", name="d"))
+    assert len(db.db) == 4
+
+
+def test_first_clients_of_an_empty_database_get_the_ids_1_and_2(source):
+    source.redis.flushall()
+    db = ClientDatabase(config={"module": REDIS})
+    assert len(db.db) == 0
+    assert db.add_client("a", "key-a")
+    assert ClientDatabase(config={"module": REDIS}).add_client("b", "key-b")
+    assert {c.client_id: c.api_key for c in db} == {1: "key-a", 2: "key-b"}
