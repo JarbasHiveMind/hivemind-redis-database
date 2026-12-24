@@ -968,6 +968,17 @@ class RedisDB(AbstractRemoteDB):
                self.redis.scan_iter(self._scan_pattern("client"), count=100))
         return max((int(i) for i in ids if i.isdigit()), default=0)
 
+    def _is_key_in_use(self, p, api_key: str) -> bool:
+        """Watch the access key in ``p``, and look for a row that holds it."""
+        index = self._api_key_index_key(api_key)
+        p.watch(index)
+        for client_id in p.smembers(index):
+            raw = p.get(self._client_key(client_id))
+            if raw and raw != CREATE_MARKER and \
+                    self._deserialize_client(raw).api_key == api_key:
+                return True
+        return False
+
     def insert_item(self, client: Client) -> int:
         """Store a new client under a new id, see ``AbstractDB``.
 
@@ -992,13 +1003,9 @@ class RedisDB(AbstractRemoteDB):
         len(self)  # sets a missing counter from the records
 
         def insert(p) -> bool:
-            index = self._api_key_index_key(client.api_key)
-            p.watch(index, self._id_sequence_key())
-            for client_id in p.smembers(index):
-                raw = p.get(self._client_key(client_id))
-                if raw and raw != CREATE_MARKER and \
-                        self._deserialize_client(raw).api_key == client.api_key:
-                    raise in_use
+            p.watch(self._id_sequence_key())
+            if self._is_key_in_use(p, client.api_key):
+                raise in_use
             client.client_id = max(highest, int(p.get(self._id_sequence_key()) or 0))
             while True:
                 client.client_id += 1
@@ -1033,6 +1040,12 @@ class RedisDB(AbstractRemoteDB):
             row = self._watched_client(p, old.client_id)
             if row is None or not row.same_row(old):
                 return False
+            if new.api_key not in (row.api_key, "revoked") and (
+                    self._authoritative_client_by_api_key(new.api_key) is not None
+                    if self._legacy_cluster_mode()
+                    else self._is_key_in_use(p, new.api_key)):
+                raise KeyInUseError(f"client {new.client_id} was not changed: "
+                                    f"another client holds its new access key")
             new.last_seen = row.last_seen
             p.multi()
             if self._legacy_cluster_mode():

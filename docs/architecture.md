@@ -46,7 +46,7 @@ The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHE
 | :--- | :--- |
 | `add_item(client)` | Stores a record. An id that exists is updated. Returns `False` and logs on an error. |
 | `insert_item(client)` | Stores a client under a new id and returns the id. Raises `KeyInUseError` when a client holds the access key. |
-| `replace_item_if_unchanged(old, new)` | Writes `new` when the record still equals `old`, `last_seen` excepted. Returns `False` when it changed. |
+| `replace_item_if_unchanged(old, new)` | Writes `new` when the record still equals `old`, `last_seen` excepted. Returns `False` when it changed. Raises `KeyInUseError` when another client holds the new access key. |
 | `touch_item(client_id, api_key, last_seen)` | Writes `last_seen` when the record holds the access key. |
 | `update_item(client)` | Calls `add_item`. |
 | `update_client(client)` | Changes an existing record only. |
