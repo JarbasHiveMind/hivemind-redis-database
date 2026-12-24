@@ -21,7 +21,7 @@ All keys start with `index_prefix`, and with `{tag}` after it when `cluster_hash
 | `client:idx:<id>` | hash | `name` and `api_key`, for RediSearch. |
 | `client:api_key_record:<key>` | string | Cached record for admission. It expires. |
 | `client:count` | string | Number of records, revoked ones included. |
-| `client:id_seq` | string | Sequence for a record that comes without an id. |
+| `client:id_seq` | string | The last id that `insert_item` gave, or the sequence for a record that comes without an id. |
 | `client:schema_version` | string | Schema version of the namespace. |
 
 ## Lookups
@@ -29,6 +29,12 @@ All keys start with `index_prefix`, and with `{tag}` after it when `cluster_hash
 `get_client_by_id` reads one key. `get_client_by_api_key` reads the cached admission record. When there is none, it looks up the id, reads the record and writes the cache. Each add, update or revoke drops the cached record of the client. With `api_key_cache_ttl` above `0`, the process also keeps the result of a lookup in memory. Legacy cluster mode has neither cache, and it reads all records.
 
 A search by `name` or `api_key` uses RediSearch when the server has the module. It uses the sets when the server has no module or RediSearch finds nothing. Both are exact matches. A search on another field reads all records, and so does each search in legacy cluster mode.
+
+## Writes of two processes
+
+`insert_item`, `replace_item_if_unchanged` and `touch_item` are safe when two processes write at the same time, on one machine or on more. Each one watches the keys that it reads (`WATCH`), and Redis refuses the write when another process changed one of them. The backend then reads again. When the connection is lost, the method raises the error of redis-py. The change can be stored in that case, when only the answer was lost. `remove_client` uses the same transaction, but it returns `False` when the connection is lost. The revoke can be stored in that case too, so call it again until it returns `True`. `add_item` and `update_item` replace the whole record, so they can undo a change that another process made after the read.
+
+In legacy cluster mode, one part is weaker. See [Redis Cluster consistency](cluster_consistency.md#the-two-cluster-modes).
 
 ## Schema migration
 
@@ -39,6 +45,9 @@ The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHE
 | Method | Behaviour |
 | :--- | :--- |
 | `add_item(client)` | Stores a record. An id that exists is updated. Returns `False` and logs on an error. |
+| `insert_item(client)` | Stores a client under a new id and returns the id. Raises `KeyInUseError` when a client holds the access key. |
+| `replace_item_if_unchanged(old, new)` | Writes `new` when the record still equals `old`, `last_seen` excepted. Returns `False` when it changed. Raises `KeyInUseError` when another client holds the new access key. |
+| `touch_item(client_id, api_key, last_seen)` | Writes `last_seen` when the record holds the access key. |
 | `update_item(client)` | Calls `add_item`. |
 | `update_client(client)` | Changes an existing record only. |
 | `delete_item(client)`, `remove_client(client_id)` | Revoke: the record keeps only the `client_id` and the access key `revoked`. |

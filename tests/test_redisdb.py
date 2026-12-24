@@ -119,12 +119,27 @@ class FakePipeline:
     def __init__(self, redis_client):
         self.redis = redis_client
         self.commands = []
+        self.watching = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.commands = []
+
+    def watch(self, *_keys):
+        self.watching = True
+
+    def multi(self):
+        self.watching = False
 
     def set(self, *args, **kwargs):
         self.commands.append(("set", args, kwargs))
         return self
 
     def get(self, *args, **kwargs):
+        if self.watching:
+            return self.redis.get(*args, **kwargs)
         self.commands.append(("get", args, kwargs))
         return self
 
@@ -220,6 +235,22 @@ class RedisDBTests(unittest.TestCase):
         self.assertEqual(db.port, 6379)
         self.assertEqual(db.subfolder, "hivemind-core")
         self.assertEqual(db.max_connections, 50)
+
+    def test_a_set_that_was_sent_twice_gives_one_client(self):
+        """redis-py sends SET NX again when the first answer is lost."""
+        fake_redis = FakeRedis()
+        store = fake_redis.set
+
+        def set_twice(*args, **kwargs):
+            fake_redis.set = store
+            store(*args, **kwargs)
+            return store(*args, **kwargs)
+
+        fake_redis.set = set_twice
+        db = self.build_db(fake_redis, is_cluster=True)
+
+        self.assertEqual(db.insert_item(Client(0, "key")), 1)
+        self.assertEqual([c.client_id for c in db], [1])
 
     def test_ssl_alias_is_accepted(self):
         fake_redis = FakeRedis()
