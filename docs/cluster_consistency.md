@@ -11,7 +11,7 @@ One client uses several Redis keys. This page tells you how to keep their writes
 
 ## The two cluster modes
 
-Without `cluster_hash_tag`, the keys of one client can be in different hash slots. This is the legacy mode. A write is not a transaction, so the backend writes only the client record. A search by `name` or `api_key` reads all records. RediSearch and the admission cache are off.
+Without `cluster_hash_tag`, the keys of one client can be in different hash slots. This is the legacy mode. A write is not a transaction, so the backend writes only the client record. A search by `name` or `api_key` reads all records. RediSearch and the admission cache are off. Each new client still gets its own id, and a change of a record is still safe. But when two processes add a client with the same access key at the same time, both can succeed.
 
 With `cluster_hash_tag`, all keys of the namespace contain the tag in braces, for example `client:{clients}:client:1`. They are in one slot, so each write is a transaction and the indexes work. The client list is small, so one slot holds it.
 

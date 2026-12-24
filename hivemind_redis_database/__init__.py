@@ -1,5 +1,6 @@
 from dataclasses import dataclass
-from typing import List, Optional, Iterable, Union
+from typing import Callable, ClassVar, Iterable, List, Optional, Union
+import copy
 import json
 import math
 import socket
@@ -11,7 +12,8 @@ from redis.cluster import ClusterNode
 from ovos_utils.log import LOG
 
 from hivemind_plugin_manager.database import (Client, AbstractDB,
-                                              AbstractRemoteDB, cast2client)
+                                              AbstractRemoteDB, KeyInUseError,
+                                              cast2client)
 
 try:  # optional C-accelerated JSON for the admission-lookup miss path
     # orjson 3.10.6 to 3.13.0 has unpatched CVEs; meteorjson is the patched fork with the same API
@@ -39,6 +41,9 @@ _KEEPALIVE_OPTIONS = {
 
 CREATE_MARKER = "__hivemind_creating__"
 CREATE_MARKER_TTL = 30
+
+#: How often a write starts again because another writer was first.
+TRANSACTION_ATTEMPTS = 100
 
 
 #: Lookup-path logger, resolved once.
@@ -130,6 +135,8 @@ class RedisDB(AbstractRemoteDB):
         ssl_cert_reqs (str): SSL certificate requirements ("required", "optional", "none") (default: "required")
         ssl_check_hostname (bool): Verify SSL hostname (default: True)
     """
+    atomic_writes: ClassVar[bool] = True
+
     host: str = "127.0.0.1"
     port: int = 6379
     name: str = "clients"
@@ -888,16 +895,7 @@ class RedisDB(AbstractRemoteDB):
 
             # Use pipeline for atomic operations
             p = self._pipeline()
-            p.set(item_key, serialized_client)
-            p.sadd(self._name_index_key(client.name), str(client.client_id))
-            p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
-            # Feed RediSearch doc
-            p.hset(self._search_doc_key(client.client_id), mapping={
-                "name": client.name,
-                "api_key": client.api_key,
-            })
-            p.incr(self._counter_key())
-            self._invalidate_api_key_records(client.api_key, writer=p)
+            self._queue_insert(p, client)
             p.execute()
             # After commit: the in-process layer cannot ride the transaction,
             # and a cached negative lookup must not outlive the new key.
@@ -910,6 +908,157 @@ class RedisDB(AbstractRemoteDB):
                 self.redis.delete(claimed_key)
             LOG.error(f"Failed to add client: {e}")
             return False
+
+    def _queue_insert(self, p, client: Client) -> None:
+        """Queue the record of a new client, its indexes and the counter."""
+        p.set(self._client_key(client.client_id), client.serialize())
+        p.sadd(self._name_index_key(client.name), str(client.client_id))
+        p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
+        # Feed RediSearch doc
+        p.hset(self._search_doc_key(client.client_id), mapping={
+            "name": client.name,
+            "api_key": client.api_key,
+        })
+        p.incr(self._counter_key())
+        self._invalidate_api_key_records(client.api_key, writer=p)
+
+    def _queue_update(self, p, old_client: Client, client: Client) -> None:
+        """Queue the changed record of a client, and its indexes."""
+        p.set(self._client_key(client.client_id), client.serialize())
+        # Update indices only if values changed
+        if old_client.name != client.name:
+            p.srem(self._name_index_key(old_client.name), str(client.client_id))
+            p.sadd(self._name_index_key(client.name), str(client.client_id))
+        if old_client.api_key != client.api_key:
+            p.srem(self._api_key_index_key(old_client.api_key), str(client.client_id))
+            p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
+        # Update RediSearch doc
+        p.hset(self._search_doc_key(client.client_id), mapping={
+            "name": client.name,
+            "api_key": client.api_key,
+        })
+        # Drop both keys: is_admin, allowed_types and password can
+        # change without the API key changing, and admission reads all
+        # of them off this record.
+        self._invalidate_api_key_records(
+            old_client.api_key, client.api_key, writer=p)
+
+    def _transaction(self, change: Callable[..., bool]) -> bool:
+        """Call ``change`` with a pipeline, and execute what it queued.
+
+        ``change`` watches the keys that it reads, calls ``multi()`` and then
+        queues its writes. Redis refuses them when another writer changed a
+        watched key, and ``change`` then runs again. It returns False to
+        write nothing.
+        """
+        for _ in range(TRANSACTION_ATTEMPTS):
+            with self.redis.pipeline(transaction=True) as p:
+                try:
+                    if not change(p):
+                        return False
+                    p.execute()
+                    return True
+                except redis.WatchError:
+                    continue
+        raise RuntimeError(f"Redis refused a write {TRANSACTION_ATTEMPTS} times, "
+                           f"because other writers changed the same client")
+
+    def _highest_client_id(self) -> int:
+        ids = (key.rsplit(":", 1)[1] for key in
+               self.redis.scan_iter(self._scan_pattern("client"), count=100))
+        return max((int(i) for i in ids if i.isdigit()), default=0)
+
+    def insert_item(self, client: Client) -> int:
+        """Store a new client under a new id, see ``AbstractDB``.
+
+        On a cluster without a hash tag, one transaction cannot cover the
+        record and the index of the access key. The id is safe there too, but
+        two inserts with one access key at the same time can both succeed.
+        """
+        client = copy.copy(client)
+        in_use = KeyInUseError(f"client '{client.name}' was not added: "
+                               f"another client holds its access key")
+        highest = self._highest_client_id()
+
+        if self._legacy_cluster_mode():
+            if self._authoritative_client_by_api_key(client.api_key) is not None:
+                raise in_use
+            client.client_id = highest + 1
+            while not self.redis.set(self._client_key(client.client_id),
+                                     client.serialize(), nx=True):
+                client.client_id += 1
+            return client.client_id
+
+        len(self)  # sets a missing counter from the records
+
+        def insert(p) -> bool:
+            index = self._api_key_index_key(client.api_key)
+            p.watch(index, self._id_sequence_key())
+            for client_id in p.smembers(index):
+                raw = p.get(self._client_key(client_id))
+                if raw and raw != CREATE_MARKER and \
+                        self._deserialize_client(raw).api_key == client.api_key:
+                    raise in_use
+            client.client_id = max(highest, int(p.get(self._id_sequence_key()) or 0))
+            while True:
+                client.client_id += 1
+                item_key = self._client_key(client.client_id)
+                p.watch(item_key)
+                if not p.exists(item_key):
+                    break
+            p.multi()
+            self._queue_insert(p, client)
+            p.set(self._id_sequence_key(), client.client_id)
+            return True
+
+        self._transaction(insert)
+        self._api_key_cache_invalidate(client.api_key)
+        return client.client_id
+
+    def _watched_client(self, p, client_id: int) -> Optional[Client]:
+        """Read a client in ``p``, which then fails when the record changes."""
+        item_key = self._client_key(client_id)
+        p.watch(item_key)
+        raw = p.get(item_key)
+        if not raw or raw == CREATE_MARKER:
+            return None
+        return self._deserialize_client(raw)
+
+    def replace_item_if_unchanged(self, old: Client, new: Client) -> bool:
+        if old.client_id != new.client_id:
+            raise ValueError("old and new must have the same client_id")
+        new = copy.copy(new)
+
+        def replace(p) -> bool:
+            row = self._watched_client(p, old.client_id)
+            if row is None or not row.same_row(old):
+                return False
+            new.last_seen = row.last_seen
+            p.multi()
+            if self._legacy_cluster_mode():
+                p.set(self._client_key(new.client_id), new.serialize())
+            else:
+                self._queue_update(p, row, new)
+            return True
+
+        written = self._transaction(replace)
+        if written:
+            self._api_key_cache_invalidate(old.api_key)
+            self._api_key_cache_invalidate(new.api_key)
+        return written
+
+    def touch_item(self, client_id: int, api_key: str, last_seen: float) -> bool:
+        # the admission cache stays: nothing there reads last_seen
+        def touch(p) -> bool:
+            row = self._watched_client(p, client_id)
+            if row is None or row.api_key != api_key:
+                return False
+            row.last_seen = last_seen
+            p.multi()
+            p.set(self._client_key(client_id), row.serialize())
+            return True
+
+        return self._transaction(touch)
 
     def delete_item(self, client: Client) -> bool:
         """
@@ -1047,26 +1196,7 @@ class RedisDB(AbstractRemoteDB):
                 return True
 
             p = self._pipeline()
-            p.set(item_key, client.serialize())
-            
-            # Update indices only if values changed
-            if old_client.name != client.name:
-                p.srem(self._name_index_key(old_client.name), str(client.client_id))
-                p.sadd(self._name_index_key(client.name), str(client.client_id))
-            if old_client.api_key != client.api_key:
-                p.srem(self._api_key_index_key(old_client.api_key), str(client.client_id))
-                p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
-            # Update RediSearch doc
-            p.hset(self._search_doc_key(client.client_id), mapping={
-                "name": client.name,
-                "api_key": client.api_key,
-            })
-            # Drop both keys: is_admin, allowed_types and password can
-            # change without the API key changing, and admission reads all
-            # of them off this record.
-            self._invalidate_api_key_records(
-                old_client.api_key, client.api_key, writer=p)
-
+            self._queue_update(p, old_client, client)
             p.execute()
             # After commit (see remove_client). Both keys, even when equal:
             # a same-key update still rewrites the record.
