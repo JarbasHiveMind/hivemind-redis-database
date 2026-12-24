@@ -36,18 +36,20 @@ Give `RedisDB` the settings from `server.json`, with `cluster_hash_tag` and `ind
 
 ## Move between backends
 
-To copy a JSON store into Redis on `127.0.0.1:6379`, use hivemind-core:
+To copy a store into Redis on `127.0.0.1:6379`, use hivemind-core. This example copies the SQLite store, which is the default of hivemind-core:
 
 ```bash
-hivemind-core migrate-db --to hivemind-redis-db-plugin
+hivemind-core migrate-db --from hivemind-sqlite-db-plugin --to hivemind-redis-db-plugin
 hpm set database hivemind-redis-db-plugin
 ```
+
+For a JSON store, omit `--from`, because its default is `hivemind-json-db-plugin`.
 
 `migrate-db` ignores the `database` block of `server.json`. It uses only the default `name` and `subfolder`, so it reaches Redis only on `127.0.0.1:6379` without a password. It does not change `server.json`, so the second command selects Redis.
 
 With hivemind-core 5.4.11a1 or later, the command copies nothing when the target holds a different access key under the same `client_id`. It also copies nothing when the target holds a source access key under another id. It names the ids. It keeps a target record that has the same id and access key. With `--replace`, the source wins. An access key that you revoked in the target can then work again.
 
-For another server or another source, use a script:
+For another Redis server, or for a store with a password or another name, use a script:
 
 ```python
 from hivemind_plugin_manager import DatabaseFactory
