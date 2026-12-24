@@ -36,8 +36,10 @@ through `lint.yml`.
 - Build keys with `_key()` and its helpers. Never put an access key or a name in
   a `SCAN` pattern.
 - Legacy cluster mode has no multi-key transaction and no admission cache.
-- A revoked record keeps only its `client_id` and the key `revoked`. Iteration
-  and `len()` include it. Lookups and searches leave it out.
+- A revoked record keeps only its `client_id` and the key `revoked`. Iteration,
+  `len()`, `get_client_by_id` and `refresh` include it, because hivemind-core
+  closes a revoked client when it reads this record. `get_client_by_api_key` and
+  `search_by_value` leave it out.
 - `len()` raises when it cannot read the count. A wrong `0` lets an added client
   replace an existing one.
 - Each access field must survive serialization.
