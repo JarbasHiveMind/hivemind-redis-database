@@ -21,8 +21,8 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    # 6.1.0 adds WATCH and MULTI for a cluster
-    "redis>=6.1.0",
+    # from 8.2.0 a cluster transaction stops on a lost connection
+    "redis>=8.2.0",
     "hiredis>=2.0.0",
     "hivemind-plugin-manager>=0.13.0a1,<1.0.0",
     "hivemind-bus-client>=0.4.4",

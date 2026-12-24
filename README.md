@@ -15,7 +15,7 @@ A client database for [hivemind-core](https://github.com/JarbasHiveMind/HiveMind
 uv pip install --prerelease=allow hivemind-redis-database
 ```
 
-You need a Redis server. The `fast` extra adds `meteorjson` to decode records faster. The package needs Python 3.11 or later, and hivemind-core needs 3.11 or later.
+You need a Redis server. redis-py supports Redis 7.2 and later. The `fast` extra adds `meteorjson` to decode records faster. The package needs Python 3.11 or later, and hivemind-core needs 3.11 or later.
 
 ## Quickstart
 
