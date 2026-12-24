@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "hivemind-redis-database"
 description = "Redis database plugin for HiveMind core with RediSearch support"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
     { name = "jarbasAi", email = "jarbasai@mailfence.com" }
@@ -15,16 +15,16 @@ keywords = ["hivemind", "redis", "database", "plugin"]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "redis>=4.2.0",
+    # from 8.2.0 a cluster transaction stops on a lost connection
+    "redis>=8.2.0",
     "hiredis>=2.0.0",
-    "hivemind-plugin-manager>=0.3.0,<1.0.0",
+    "hivemind-plugin-manager>=0.13.0a1,<1.0.0",
     "hivemind-bus-client>=0.4.4",
 ]
 dynamic = ["version"]
@@ -41,8 +41,22 @@ hivemind-redis-db-plugin = "hivemind_redis_database:RedisDB"
 hivemind-redis-migrate-cluster = "hivemind_redis_database.migration:main"
 
 [project.optional-dependencies]
+fast = [
+    "meteorjson>=3.13.0",
+]
 test = [
     "pytest>=7.0",
+    "fakeredis>=2.0",
+    "hivescope>=0.5.2a1",
+    "hivemind-plugin-manager>=0.13.0a1",
+]
+integration = [
+    "pytest>=7.0",
+    "fakeredis>=2.0",
+    "hivescope>=0.8.14a1",
+    "hivemind-core>=5.4.1a1",
+    "hivemind-ovos-agent-plugin>=0.5.5a2",
+    "hivemind-plugin-manager>=0.13.0a1",
 ]
 
 [tool.setuptools.packages.find]

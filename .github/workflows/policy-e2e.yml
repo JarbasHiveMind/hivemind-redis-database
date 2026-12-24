@@ -1,0 +1,21 @@
+name: Policy Migration E2E
+
+on:
+  pull_request:
+    branches: [dev, master]
+  workflow_dispatch:
+
+jobs:
+  policy_e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      # Cross-repo policy stack lives in the [integration] extra (floors in
+      # pyproject, not pinned here) so it tracks the latest published prereleases.
+      - run: pip install --pre -e ".[integration]"
+      # the test module skips when one of these is missing; fail here instead
+      - run: python -c "import hivemind_core.policy, hivemind_ovos_agent_plugin, hivescope, fakeredis, hivemind_redis_database; print(hivemind_redis_database.__file__)"
+      - run: pytest tests/e2e/test_policy_migration_e2e.py -q -p no:cacheprovider

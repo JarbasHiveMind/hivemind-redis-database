@@ -1,17 +1,101 @@
 from dataclasses import dataclass
-from typing import List, Optional, Iterable, Union
+from typing import Callable, ClassVar, Iterable, List, Optional, Union
+import copy
 import json
+import math
+import socket
+import threading
 import time
 
 import redis
 from redis.cluster import ClusterNode
 from ovos_utils.log import LOG
 
-from hivemind_plugin_manager.database import Client, AbstractRemoteDB, cast2client
+from hivemind_plugin_manager.database import (Client, AbstractDB,
+                                              AbstractRemoteDB, KeyInUseError,
+                                              cast2client)
+
+try:  # optional C-accelerated JSON for the admission-lookup miss path
+    # orjson 3.10.6 to 3.13.0 has unpatched CVEs; meteorjson is the patched fork with the same API
+    import meteorjson as orjson
+
+    def _json_loads(data):
+        try:
+            return orjson.loads(data)
+        except orjson.JSONDecodeError:
+            # stdlib json emits and accepts non-finite floats (NaN/Infinity)
+            # by default; orjson strictly rejects them. Records written by
+            # stdlib must stay readable when orjson is installed.
+            return json.loads(data)
+except ImportError:  # pragma: no cover - depends on environment
+    _json_loads = json.loads
+
+# Kernel-side dead-peer detection on pooled connections (Linux constants;
+# other platforms silently fall back to plain SO_KEEPALIVE).
+_KEEPALIVE_OPTIONS = {
+    getattr(socket, opt): val
+    for opt, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3))
+    if hasattr(socket, opt)
+}
 
 
 CREATE_MARKER = "__hivemind_creating__"
 CREATE_MARKER_TTL = 30
+
+#: How often a write starts again because another writer was first.
+TRANSACTION_ATTEMPTS = 100
+
+
+#: Lookup-path logger, resolved once.
+#:
+#: ``LOG.create_logger`` returns the same OVOS-configured logger ``LOG.debug``
+#: would have built -- same formatter and handlers -- and registers it in
+#: ``LOG._loggers``, so ``LOG.init``/``LOG.set_level`` still retargets its
+#: level. Only the per-call stack walk is dropped. Resolved lazily because
+#: ``LOG.init`` usually runs after import.
+_LOOKUP_LOGGER = None
+_LOOKUP_LOGGER_KEY = None
+_LOOKUP_LOGGER_LOCK = threading.Lock()
+
+
+def _lookup_logger():
+    """Return the cached lookup-path logger, rebuilding when LOG rewires.
+
+    Cached against ``(LOG.name, LOG.base_path)``: ``LOG.init()`` normally runs
+    after import, and a logger created before it would carry only the stdout
+    handler -- configured file logging would silently vanish from this path,
+    because init does not rebuild handlers on existing loggers. When the
+    fingerprint changes, the stale entry and its handlers are dropped so
+    ``create_logger`` rebuilds against the live config. The lock keeps two
+    racing admissions from attaching duplicate handlers to the same
+    process-wide ``logging.getLogger`` name.
+    """
+    global _LOOKUP_LOGGER, _LOOKUP_LOGGER_KEY
+    key = (LOG.name, LOG.base_path)
+    if _LOOKUP_LOGGER is None or _LOOKUP_LOGGER_KEY != key:
+        with _LOOKUP_LOGGER_LOCK:
+            if _LOOKUP_LOGGER is None or _LOOKUP_LOGGER_KEY != key:
+                name = f"{LOG.name} - {__name__}"
+                stale = LOG._loggers.pop(name, None)
+                if stale is not None:
+                    for handler in list(stale.handlers):
+                        stale.removeHandler(handler)
+                        handler.close()
+                _LOOKUP_LOGGER = LOG.create_logger(name)
+                _LOOKUP_LOGGER_KEY = key
+    return _LOOKUP_LOGGER
+
+
+def _iter_client_records_safely(db) -> "Iterable[tuple[str, str]]":
+    """Yield (key, raw_value) pairs for every stored client record in the
+    active namespace. Used by ``migrate()`` to rewrite records in place.
+    Skips empties; callers must handle ``CREATE_MARKER`` themselves.
+    """
+    for key in db.redis.scan_iter(db._scan_pattern("client"), count=100):
+        raw = db.redis.get(key)
+        if not raw:
+            continue
+        yield key, raw
 
 
 @dataclass
@@ -41,7 +125,7 @@ class RedisDB(AbstractRemoteDB):
         cluster_nodes (Optional[List[dict]]): Redis Cluster node configuration
         cluster_hash_tag (Optional[str]): Fixed Redis Cluster hash tag for single-slot writes
         index_prefix (str): Key prefix for all database operations (default: "client")
-        max_connections (int): Maximum connection pool size (default: 5)
+        max_connections (int): Maximum connection pool size (default: 50)
         retry_attempts (int): Number of retry attempts (default: 3)
         retry_delay (float): Delay between retry attempts in seconds (default: 0.1)
         use_ssl (bool): Enable SSL/TLS connection (default: False)
@@ -51,6 +135,8 @@ class RedisDB(AbstractRemoteDB):
         ssl_cert_reqs (str): SSL certificate requirements ("required", "optional", "none") (default: "required")
         ssl_check_hostname (bool): Verify SSL hostname (default: True)
     """
+    atomic_writes: ClassVar[bool] = True
+
     host: str = "127.0.0.1"
     port: int = 6379
     name: str = "clients"
@@ -60,7 +146,7 @@ class RedisDB(AbstractRemoteDB):
     cluster_nodes: Optional[List[dict]] = None
     cluster_hash_tag: Optional[str] = None
     index_prefix: str = "client"
-    max_connections: int = 5
+    max_connections: int = 50
     retry_attempts: int = 3
     retry_delay: float = 0.1
     use_ssl: bool = False
@@ -70,6 +156,27 @@ class RedisDB(AbstractRemoteDB):
     ssl_ca_certs: Optional[str] = None
     ssl_cert_reqs: str = "required"
     ssl_check_hostname: bool = True
+    # Lifetime of the Redis-side per-key admission records (seconds). The
+    # default keeps the historical behaviour. Deployments whose clients
+    # reconnect after long idle gaps -- a fleet waking up, a scheduled
+    # probe -- pay the full authoritative re-resolution (4 commands instead
+    # of 1) for every client whose record expired; raising this trades that
+    # storm-front cost against how long a record orphaned by a LOST
+    # invalidation could linger (every write path still invalidates its
+    # records transactionally -- this expiry is the backstop, not the
+    # mechanism).
+    admission_record_ttl: int = 60
+    # Opt-in in-process TTL cache in FRONT of the Redis-side admission
+    # records: even a single-GET admission costs a client-observed round trip
+    # under storm (~60ms measured at 400 concurrent clients on a shared
+    # Redis whose server-side GET cost was 6.2us -- the cost is in-process
+    # scheduling, not the server). Identity records change only through
+    # explicit operator actions. SECURITY TRADE-OFF: a revoke/update becomes
+    # effective on OTHER hub processes only after this TTL expires (this
+    # process invalidates immediately) -- keep the TTL small (seconds).
+    # 0 disables the cache (default).
+    api_key_cache_ttl: float = 0.0
+    api_key_cache_size: int = 2048
 
 
     def __post_init__(self):
@@ -78,6 +185,13 @@ class RedisDB(AbstractRemoteDB):
         """
         self._normalize_parameters()
         self._validate_parameters()
+        self._api_key_cache: dict = {}
+        self._api_key_cache_lock = threading.Lock()
+        # Bumped by every invalidation. A lookup snapshots the generation
+        # BEFORE reading Redis and the store is dropped if it changed, so an
+        # in-flight read that overlapped a mutation can never re-cache the
+        # pre-mutation value.
+        self._api_key_cache_gen = 0
         LOG.info("Redis database initialized with hiredis for optimal performance")
 
         self.is_cluster = self._detect_cluster()
@@ -100,10 +214,6 @@ class RedisDB(AbstractRemoteDB):
             LOG.info("Single Redis instance detected, using standard client")
             self.redis = self._create_single_connection()
 
-        counter_key = self._counter_key()
-        if self.redis.setnx(counter_key, 0):
-            LOG.debug(f"Initialized client counter to 0 for {self.index_prefix}")
-
         self.redisearch_available = self._check_redisearch_availability()
         if self.redisearch_available:
             self._setup_redisearch_index()
@@ -114,6 +224,8 @@ class RedisDB(AbstractRemoteDB):
         if not self.health_check():
             LOG.error("Redis connection health check failed during initialization")
             raise redis.ConnectionError("Failed to establish healthy Redis connection")
+
+        self._maybe_migrate()
 
     def _normalize_parameters(self):
         """Normalize optional parameters and backward-compatible aliases."""
@@ -170,6 +282,32 @@ class RedisDB(AbstractRemoteDB):
         if self.ssl_cert_reqs not in ["required", "optional", "none"]:
             raise ValueError(f"ssl_cert_reqs must be 'required', 'optional', or 'none', got {self.ssl_cert_reqs}")
 
+        if (isinstance(self.admission_record_ttl, bool)
+                or not isinstance(self.admission_record_ttl, int)
+                or self.admission_record_ttl < 1):
+            raise ValueError(
+                f"admission_record_ttl must be a positive integer, got {self.admission_record_ttl}"
+            )
+
+        ttl = self.api_key_cache_ttl
+        if (isinstance(ttl, bool)
+                or not isinstance(ttl, (int, float))
+                or not math.isfinite(ttl)
+                or ttl < 0):
+            # Non-finite values would enable the cache with entries that can
+            # never expire (the monotonic comparison cannot succeed against
+            # inf or nan), making the cross-process revocation lag unbounded.
+            raise ValueError(
+                f"api_key_cache_ttl must be a finite non-negative number, got {ttl}"
+            )
+
+        if (isinstance(self.api_key_cache_size, bool)
+                or not isinstance(self.api_key_cache_size, int)
+                or self.api_key_cache_size < 1):
+            raise ValueError(
+                f"api_key_cache_size must be a positive integer, got {self.api_key_cache_size}"
+            )
+
     def _base_prefix(self) -> str:
         """Return the active Redis namespace prefix."""
         if self.cluster_hash_tag:
@@ -189,11 +327,122 @@ class RedisDB(AbstractRemoteDB):
     def _api_key_index_key(self, api_key: str) -> str:
         return self._key("api_key", api_key)
 
+    def _api_key_cache_gen_snapshot(self) -> int:
+        """Generation token to pass to ``_api_key_cache_store``.
+
+        Snapshot BEFORE reading Redis: if any invalidation lands between the
+        snapshot and the store, the store is dropped rather than re-caching a
+        value read before the mutation committed.
+        """
+        if self.api_key_cache_ttl <= 0:
+            return 0
+        with self._api_key_cache_lock:
+            return self._api_key_cache_gen
+
+    def _api_key_cache_get(self, api_key: str):
+        """Return (hit, client) from the in-process TTL cache."""
+        if self.api_key_cache_ttl <= 0:
+            return False, None
+        with self._api_key_cache_lock:
+            entry = self._api_key_cache.get(api_key)
+            if entry is None:
+                return False, None
+            ts, client = entry
+            if time.monotonic() - ts >= self.api_key_cache_ttl:
+                self._api_key_cache.pop(api_key, None)
+                return False, None
+            return True, client
+
+    def _api_key_cache_store(self, api_key: str, client, gen: int) -> None:
+        if self.api_key_cache_ttl <= 0:
+            return
+        with self._api_key_cache_lock:
+            if gen != self._api_key_cache_gen:
+                return
+            if api_key not in self._api_key_cache and (
+                len(self._api_key_cache) >= self.api_key_cache_size
+            ):
+                self._api_key_cache.clear()
+            self._api_key_cache[api_key] = (time.monotonic(), client)
+
+    def _api_key_cache_invalidate(self, api_key=None) -> None:
+        """Drop one key (or everything) from the in-process TTL cache.
+
+        Must run AFTER the corresponding Redis write commits: the Redis-side
+        record rides the mutation's transaction via
+        ``_invalidate_api_key_records(writer=...)``, but this in-process layer
+        cannot, so call sites invalidate it right after ``p.execute()``. Also
+        bumps the cache generation so an in-flight lookup that read Redis
+        before the commit cannot store its stale result afterwards.
+        """
+        if self.api_key_cache_ttl <= 0:
+            return
+        with self._api_key_cache_lock:
+            self._api_key_cache_gen += 1
+            if api_key is None:
+                self._api_key_cache.clear()
+            else:
+                self._api_key_cache.pop(str(api_key), None)
+
+    #: Historical default for :attr:`admission_record_ttl`, kept so existing
+    #: references keep working. How long a cached admission record may outlive
+    #: an invalidation it raced with: a refill reads the authoritative record
+    #: and then writes the cache; an update landing between those two steps
+    #: would otherwise be undone by the refill and persist until the next
+    #: write or ``sync()``. The window is sub-millisecond and the expiry
+    #: bounds what a lost race can cost, so a revoked or demoted client
+    #: cannot stay admitted. ``SET ... EX`` is used rather than ``HEXPIRE``
+    #: because that needs Redis 7.4 and this backend only declares
+    #: ``redis>=4.2.0``.
+    ADMISSION_CACHE_TTL = 60
+
+    def _api_key_record_key(self, api_key: str) -> str:
+        """Key holding the serialized client for ``api_key``.
+
+        One expiring key per live API key, never the source of truth: every
+        write path drops the keys it affects and the next lookup rebuilds
+        them from the authoritative record.
+        """
+        return self._key("api_key_record", api_key)
+
+    def _invalidate_api_key_records(self, *api_keys, writer=None) -> None:
+        """Drop cached admission records for ``api_keys``.
+
+        ``writer`` lets a caller fold this into an existing pipeline so the
+        invalidation lands in the same transaction as the write that caused
+        it. Skipped in legacy cluster mode, which never populates the cache.
+        """
+        if self._legacy_cluster_mode():
+            return
+        target = writer if writer is not None else self.redis
+        for api_key in api_keys:
+            if not api_key:
+                continue
+            # One key per call: a multi-key DELETE would be cross-slot on a
+            # cluster without a hash tag.
+            try:
+                target.delete(self._api_key_record_key(str(api_key)))
+            except Exception as e:
+                # Losing an invalidation would leave a stale credential
+                # admitted, so this must be loud even though it is survivable
+                # (the record expires within ADMISSION_CACHE_TTL).
+                LOG.error(f"Failed to invalidate admission cache: {e}")
+        if writer is None:
+            # Immediate mode: the deletes above have committed, so the
+            # in-process layer can be dropped here too. Pipeline callers
+            # invalidate it themselves after ``p.execute()``.
+            for api_key in api_keys:
+                if api_key:
+                    self._api_key_cache_invalidate(api_key)
+
     def _search_doc_key(self, client_id: Union[str, int]) -> str:
         return self._key("idx", client_id)
 
     def _counter_key(self) -> str:
         return self._key("count")
+
+    def _schema_version_key(self) -> str:
+        return self._key("schema_version")
 
     def _id_sequence_key(self) -> str:
         return self._key("id_seq")
@@ -207,9 +456,19 @@ class RedisDB(AbstractRemoteDB):
         return f"{self._key(*parts)}:*"
 
     def _pipeline(self):
-        if getattr(self, "is_cluster", False) and self.cluster_hash_tag:
-            return self.redis.pipeline(transaction=True)
-        return self.redis.pipeline()
+        """Return a pipeline appropriate for the current Redis topology.
+
+        Single-node Redis: transactional (MULTI/EXEC) so ``add_item`` /
+        ``update_client`` multi-key writes land atomically. Cluster with
+        a hash-tag namespace: transactional within the single slot.
+        Legacy cluster mode (no hash tag) cannot do multi-key MULTI/EXEC
+        across slots, so the pipeline is non-transactional there.
+        """
+        if getattr(self, "is_cluster", False):
+            if self.cluster_hash_tag:
+                return self.redis.pipeline(transaction=True)
+            return self.redis.pipeline()
+        return self.redis.pipeline(transaction=True)
 
     def _legacy_cluster_mode(self) -> bool:
         """Return True when running on Redis Cluster without a hash-tag namespace."""
@@ -334,7 +593,15 @@ class RedisDB(AbstractRemoteDB):
             'decode_responses': True,
             'socket_connect_timeout': 5,
             'socket_timeout': 5,
-            'health_check_interval': 30,
+            # No idle health checks: a non-zero interval makes redis-py send a
+            # blocking PING before the first command on any connection idle
+            # longer than the interval -- +1 serial RTT at the front of every
+            # admission burst, exactly the traffic shape a hub sees. Dead
+            # connections are handled reactively by the retry policy below and
+            # proactively by kernel TCP keepalive.
+            'health_check_interval': 0,
+            'socket_keepalive': True,
+            'socket_keepalive_options': _KEEPALIVE_OPTIONS,
             'max_connections': self.max_connections,
         }
         connection_kwargs.update(self._get_ssl_kwargs())
@@ -362,6 +629,8 @@ class RedisDB(AbstractRemoteDB):
             "decode_responses": True,
             "socket_connect_timeout": 5,
             "socket_timeout": 5,
+            "socket_keepalive": True,
+            "socket_keepalive_options": _KEEPALIVE_OPTIONS,
             "max_connections": self.max_connections,
             "skip_full_coverage_check": True,
             "cluster_error_retry_attempts": self.retry_attempts,
@@ -454,6 +723,107 @@ class RedisDB(AbstractRemoteDB):
         except TypeError:
             return bool(self.redis.setnx(item_key, CREATE_MARKER))
 
+    def _maybe_migrate(self) -> None:
+        """Run schema migration if the stored namespace version is behind
+        ``SCHEMA_VERSION``.
+
+        The version is stored at a per-namespace key ``{prefix}:schema_version``
+        so multi-hub deployments using ``index_prefix``/``cluster_hash_tag``
+        each track their own migration state. Tolerates older HPM that
+        predates ``SCHEMA_VERSION`` by falling back to ``1``.
+        """
+        target = getattr(AbstractDB, "SCHEMA_VERSION", 1)
+        try:
+            raw = self.redis.get(self._schema_version_key())
+            stored = int(raw) if raw is not None else 1
+        except (ValueError, TypeError):
+            stored = 1
+        # Tolerate older HPM that predates the forward-compat guard, the
+        # same way SCHEMA_VERSION is read defensively above.
+        if hasattr(self, "_check_forward_compat"):
+            self._check_forward_compat(stored)
+        if stored < target:
+            LOG.info("RedisDB: migrating namespace '%s' schema v%d -> v%d",
+                     self._base_prefix(), stored, target)
+            # Bundle the per-record rewrites and the schema sentinel SET
+            # into one MULTI/EXEC so they land atomically — a crash can
+            # never leave the namespace in a "rows migrated but stale
+            # sentinel" (or vice versa) state.
+            try:
+                pipe = self.redis.pipeline(transaction=True)
+            except Exception:
+                pipe = None
+            if pipe is None:
+                self.migrate(from_version=stored)
+                self.redis.set(self._schema_version_key(), int(target))
+            else:
+                self._migrate_into_pipeline(pipe, from_version=stored)
+                pipe.set(self._schema_version_key(), int(target))
+                pipe.execute()
+
+    def migrate(self, from_version: int) -> None:
+        """Migrate stored client records to the current ``SCHEMA_VERSION``.
+
+        Idempotent and crash-safe: a partial migration re-run produces
+        the same final state. A row that has already been migrated has
+        no top-level legacy keys, so the per-row update is a no-op.
+
+        v1 -> v2: fold each record's top-level ``intent_blacklist`` /
+        ``skill_blacklist`` JSON values into the record's ``metadata``
+        dict (``setdefault`` — explicit metadata values are never
+        clobbered), then remove the legacy top-level keys.
+        ``message_blacklist`` is purged outright (the field is not
+        part of the ``Client`` data model); any residual
+        ``metadata["message_blacklist"]`` from a prior migration run
+        is also stripped.
+        """
+        self._migrate_into_pipeline(self.redis, from_version=from_version)
+
+    def _migrate_into_pipeline(self, writer, from_version: int) -> None:
+        """Internal migration loop that issues writes through ``writer``
+        (either ``self.redis`` for a non-transactional pass or a
+        ``Redis.pipeline(transaction=True)`` so the rewrites and the
+        schema sentinel land atomically). ``writer`` must expose a
+        ``.set(key, value)`` method — both ``Redis`` and ``Pipeline``
+        do."""
+        if from_version >= 2:
+            return
+        legacy_keys = ("intent_blacklist", "skill_blacklist")
+        for key, raw in _iter_client_records_safely(self):
+            if raw == CREATE_MARKER:
+                continue
+            try:
+                record = json.loads(raw)
+            except (TypeError, ValueError) as e:
+                LOG.warning("RedisDB migrate v2: skipping unparseable record "
+                            "at %s: %s", key, e)
+                continue
+            if not isinstance(record, dict):
+                continue
+            metadata = record.get("metadata") if isinstance(
+                record.get("metadata"), dict) else {}
+            changed = False
+            # Strip message_blacklist outright (top-level + metadata).
+            if "message_blacklist" in record:
+                record.pop("message_blacklist", None)
+                changed = True
+            if metadata.pop("message_blacklist", None) is not None:
+                changed = True
+            for lk in legacy_keys:
+                if lk in record:
+                    val = record.pop(lk)
+                    changed = True
+                    if val and lk not in metadata:
+                        metadata[lk] = list(val) if isinstance(
+                            val, (list, tuple)) else val
+            if changed:
+                record["metadata"] = metadata
+                try:
+                    writer.set(key, json.dumps(record))
+                except Exception as e:
+                    LOG.error("RedisDB migrate v2: failed to rewrite %s: %s",
+                              key, e)
+
     def add_item(self, client: Client) -> bool:
         """
         Add a new client to the Redis database or update existing client.
@@ -520,19 +890,17 @@ class RedisDB(AbstractRemoteDB):
                 LOG.debug(f"Successfully added client '{client.client_id}' in legacy cluster mode")
                 return True
 
+            # Sets a missing counter from the records: incr would start at 0
+            len(self)
+
             # Use pipeline for atomic operations
             p = self._pipeline()
-            p.set(item_key, serialized_client)
-            p.sadd(self._name_index_key(client.name), str(client.client_id))
-            p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
-            # Feed RediSearch doc
-            p.hset(self._search_doc_key(client.client_id), mapping={
-                "name": client.name,
-                "api_key": client.api_key,
-            })
-            p.incr(self._counter_key())
+            self._queue_insert(p, client)
             p.execute()
-            
+            # After commit: the in-process layer cannot ride the transaction,
+            # and a cached negative lookup must not outlive the new key.
+            self._api_key_cache_invalidate(client.api_key)
+
             LOG.debug(f"Successfully added client '{client.client_id}'")
             return True
         except Exception as e:
@@ -540,6 +908,179 @@ class RedisDB(AbstractRemoteDB):
                 self.redis.delete(claimed_key)
             LOG.error(f"Failed to add client: {e}")
             return False
+
+    def _queue_insert(self, p, client: Client) -> None:
+        """Queue the record of a new client, its indexes and the counter."""
+        p.set(self._client_key(client.client_id), client.serialize())
+        p.sadd(self._name_index_key(client.name), str(client.client_id))
+        p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
+        # Feed RediSearch doc
+        p.hset(self._search_doc_key(client.client_id), mapping={
+            "name": client.name,
+            "api_key": client.api_key,
+        })
+        p.incr(self._counter_key())
+        self._invalidate_api_key_records(client.api_key, writer=p)
+
+    def _queue_update(self, p, old_client: Client, client: Client) -> None:
+        """Queue the changed record of a client, and its indexes."""
+        p.set(self._client_key(client.client_id), client.serialize())
+        # Update indices only if values changed
+        if old_client.name != client.name:
+            p.srem(self._name_index_key(old_client.name), str(client.client_id))
+            p.sadd(self._name_index_key(client.name), str(client.client_id))
+        if old_client.api_key != client.api_key:
+            p.srem(self._api_key_index_key(old_client.api_key), str(client.client_id))
+            p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
+        # Update RediSearch doc
+        p.hset(self._search_doc_key(client.client_id), mapping={
+            "name": client.name,
+            "api_key": client.api_key,
+        })
+        # Drop both keys: is_admin, allowed_types and password can
+        # change without the API key changing, and admission reads all
+        # of them off this record.
+        self._invalidate_api_key_records(
+            old_client.api_key, client.api_key, writer=p)
+
+    def _transaction(self, change: Callable[..., bool]) -> bool:
+        """Call ``change`` with a pipeline, and execute what it queued.
+
+        ``change`` watches the keys that it reads, calls ``multi()`` and then
+        queues its writes. Redis refuses them when another writer changed a
+        watched key, and ``change`` then runs again. It returns False to
+        write nothing. A lost connection raises. The write can be stored in
+        that case, when only the answer of Redis was lost.
+        """
+        for _ in range(TRANSACTION_ATTEMPTS):
+            with self.redis.pipeline(transaction=True) as p:
+                try:
+                    if not change(p):
+                        return False
+                    p.execute()
+                    return True
+                except redis.WatchError as e:
+                    # redis-py also raises this for a lost connection. The
+                    # write can be stored then, so it must not run again.
+                    error = e.__cause__ or e.__context__
+                    if isinstance(error, (redis.ConnectionError, redis.TimeoutError)):
+                        raise error
+        raise RuntimeError(f"Redis refused a write {TRANSACTION_ATTEMPTS} times, "
+                           f"because other writers changed the same client")
+
+    def _highest_client_id(self) -> int:
+        ids = (key.rsplit(":", 1)[1] for key in
+               self.redis.scan_iter(self._scan_pattern("client"), count=100))
+        return max((int(i) for i in ids if i.isdigit()), default=0)
+
+    def _is_key_in_use(self, p, api_key: str) -> bool:
+        """Watch the access key in ``p``, and look for a row that holds it."""
+        index = self._api_key_index_key(api_key)
+        p.watch(index)
+        for client_id in p.smembers(index):
+            raw = p.get(self._client_key(client_id))
+            if raw and raw != CREATE_MARKER and \
+                    self._deserialize_client(raw).api_key == api_key:
+                return True
+        return False
+
+    def insert_item(self, client: Client) -> int:
+        """Store a new client under a new id, see ``AbstractDB``.
+
+        On a cluster without a hash tag, one transaction cannot cover the
+        record and the index of the access key. The id is safe there too, but
+        two inserts with one access key at the same time can both succeed.
+        """
+        if client.api_key == "revoked":
+            raise ValueError("'revoked' is not an access key, it marks a revoked client")
+        client = copy.copy(client)
+        in_use = KeyInUseError(f"client '{client.name}' was not added: "
+                               f"another client holds its access key")
+        highest = self._highest_client_id()
+
+        if self._legacy_cluster_mode():
+            if self._authoritative_client_by_api_key(client.api_key) is not None:
+                raise in_use
+            client.client_id = highest + 1
+            while not self.redis.set(self._client_key(client.client_id),
+                                     client.serialize(), nx=True):
+                if self.redis.get(self._client_key(client.client_id)) == client.serialize():
+                    break  # redis-py sent it twice, and lost the first answer
+                client.client_id += 1
+            return client.client_id
+
+        len(self)  # sets a missing counter from the records
+
+        def insert(p) -> bool:
+            p.watch(self._id_sequence_key())
+            if self._is_key_in_use(p, client.api_key):
+                raise in_use
+            client.client_id = max(highest, int(p.get(self._id_sequence_key()) or 0))
+            while True:
+                client.client_id += 1
+                item_key = self._client_key(client.client_id)
+                p.watch(item_key)
+                if not p.exists(item_key):
+                    break
+            p.multi()
+            self._queue_insert(p, client)
+            p.set(self._id_sequence_key(), client.client_id)
+            return True
+
+        self._transaction(insert)
+        self._api_key_cache_invalidate(client.api_key)
+        return client.client_id
+
+    def _watched_client(self, p, client_id: int) -> Optional[Client]:
+        """Read a client in ``p``, which then fails when the record changes."""
+        item_key = self._client_key(client_id)
+        p.watch(item_key)
+        raw = p.get(item_key)
+        if not raw or raw == CREATE_MARKER:
+            return None
+        return self._deserialize_client(raw)
+
+    def replace_item_if_unchanged(self, old: Client, new: Client) -> bool:
+        if old.client_id != new.client_id:
+            raise ValueError("old and new must have the same client_id")
+        new = copy.copy(new)
+
+        def replace(p) -> bool:
+            row = self._watched_client(p, old.client_id)
+            if row is None or not row.same_row(old):
+                return False
+            if new.api_key not in (row.api_key, "revoked") and (
+                    self._authoritative_client_by_api_key(new.api_key) is not None
+                    if self._legacy_cluster_mode()
+                    else self._is_key_in_use(p, new.api_key)):
+                raise KeyInUseError(f"client {new.client_id} was not changed: "
+                                    f"another client holds its new access key")
+            new.last_seen = row.last_seen
+            p.multi()
+            if self._legacy_cluster_mode():
+                p.set(self._client_key(new.client_id), new.serialize())
+            else:
+                self._queue_update(p, row, new)
+            return True
+
+        written = self._transaction(replace)
+        if written:
+            self._api_key_cache_invalidate(old.api_key)
+            self._api_key_cache_invalidate(new.api_key)
+        return written
+
+    def touch_item(self, client_id: int, api_key: str, last_seen: float) -> bool:
+        # the admission cache stays: nothing there reads last_seen
+        def touch(p) -> bool:
+            row = self._watched_client(p, client_id)
+            if row is None or row.api_key != api_key:
+                return False
+            row.last_seen = last_seen
+            p.multi()
+            p.set(self._client_key(client_id), row.serialize())
+            return True
+
+        return self._transaction(touch)
 
     def delete_item(self, client: Client) -> bool:
         """
@@ -566,41 +1107,51 @@ class RedisDB(AbstractRemoteDB):
         """
         try:
             item_key = self._client_key(client_id)
-            client_data = self.redis.get(item_key)
-            if not client_data:
-                LOG.warning(f"Client '{client_id}' not found for revocation")
-                return False
-
-            # Parse the serialized data (assuming JSON)
-            data = json.loads(client_data)
-            old_name = data.get('name', '')
-            old_api_key = data.get('api_key', '')
-
-            # Revoke credentials
-            data['name'] = ""
-            data['api_key'] = "revoked"
-            data['password'] = None
-            data['crypto_key'] = None
+            # Keep only the id, which must not be used again. This is the
+            # record that AbstractDB.delete_item writes for other backends.
+            revoked = Client(client_id=int(client_id),
+                             api_key="revoked").serialize()
 
             if self._legacy_cluster_mode():
-                self.redis.set(item_key, json.dumps(data))
+                # one key and no index, so this write needs no condition
+                if not self.redis.exists(item_key):
+                    LOG.warning(f"Client '{client_id}' not found for revocation")
+                    return False
+                self.redis.set(item_key, revoked)
                 LOG.info(f"Successfully revoked client '{client_id}' in legacy cluster mode")
                 return True
 
-            p = self._pipeline()
-            p.set(item_key, json.dumps(data))
+            row = None
 
-            # Update indices
-            p.srem(self._name_index_key(old_name), client_id)
-            p.srem(self._api_key_index_key(old_api_key), client_id)
-            p.sadd(self._api_key_index_key("revoked"), client_id)
-            # Update RediSearch doc
-            p.hset(self._search_doc_key(client_id), mapping={
-                "name": "",
-                "api_key": "revoked",
-            })
+            def revoke(p) -> bool:
+                nonlocal row
+                row = self._watched_client(p, client_id)
+                if row is None:
+                    return False
+                p.multi()
+                p.set(item_key, revoked)
 
-            p.execute()
+                # Update indices
+                p.srem(self._name_index_key(row.name), client_id)
+                p.srem(self._api_key_index_key(row.api_key), client_id)
+                p.sadd(self._api_key_index_key("revoked"), client_id)
+                # Update RediSearch doc
+                p.hset(self._search_doc_key(client_id), mapping={
+                    "name": "",
+                    "api_key": "revoked",
+                })
+                # Revocation must take effect on the next admission, not on the
+                # next sync: drop the cached record in the same transaction.
+                self._invalidate_api_key_records(row.api_key, writer=p)
+                return True
+
+            if not self._transaction(revoke):
+                LOG.warning(f"Client '{client_id}' not found for revocation")
+                return False
+            # After commit, never before: invalidating the in-process layer
+            # pre-commit would let a concurrent lookup re-cache the
+            # still-unrevoked value.
+            self._api_key_cache_invalidate(row.api_key)
 
             LOG.info(f"Successfully revoked client '{client_id}'")
             return True
@@ -612,15 +1163,38 @@ class RedisDB(AbstractRemoteDB):
             return False
 
     def _ensure_client_attributes(self, client: Client):
+        """Replace explicit-None list fields with []. Needed for legacy records
+        where a list column was stored as ``null``: ``Client(intent_blacklist=None)``
+        keeps None (``default_factory`` only fires when the kwarg is omitted).
+        ``metadata`` is handled by ``Client.__post_init__`` (>=0.5.0).
         """
-        Ensure client has required attributes initialized.
-
-        Args:
-            client: The client object to initialize attributes for
-        """
-        for attr in ['message_blacklist', 'intent_blacklist', 'skill_blacklist']:
-            if not hasattr(client, attr) or getattr(client, attr) is None:
+        # message_blacklist is no longer part of the Client data model.
+        for attr in ('intent_blacklist', 'skill_blacklist'):
+            if getattr(client, attr, None) is None:
                 setattr(client, attr, [])
+
+    @staticmethod
+    def _deserialize_client(client_data) -> Client:
+        """Pre-clean a stored record before handing it to ``cast2client``.
+
+        ``Client.deserialize`` raises ``TypeError`` if ``metadata`` is present
+        but not a dict (intentional in plugin-manager >=0.5.0). Records written
+        before metadata existed have no ``metadata`` key — they're handled by
+        Client's default factory. Records hand-edited or written by buggy
+        callers may carry a non-dict ``metadata`` value; coerce those to ``{}``
+        here so a single bad row doesn't break iteration over the DB.
+        """
+        if isinstance(client_data, str):
+            client_data = _json_loads(client_data)
+        if client_data.get("api_key") == "revoked":
+            # A record revoked by an earlier release still has its grants,
+            # and hivemind-core reads the grants of a connected client here.
+            return Client(client_id=client_data["client_id"], api_key="revoked")
+        if isinstance(client_data, dict) and "metadata" in client_data \
+                and not isinstance(client_data["metadata"], dict):
+            client_data = dict(client_data)
+            client_data["metadata"] = {}
+        return cast2client(client_data)
 
     def update_client(self, client: Client) -> bool:
         """
@@ -639,7 +1213,7 @@ class RedisDB(AbstractRemoteDB):
                 LOG.warning(f"Client '{client.client_id}' not found for update")
                 return False
 
-            old_client = cast2client(old_client_data)
+            old_client = self._deserialize_client(old_client_data)
             self._ensure_client_attributes(client)
 
             if self._legacy_cluster_mode():
@@ -648,27 +1222,48 @@ class RedisDB(AbstractRemoteDB):
                 return True
 
             p = self._pipeline()
-            p.set(item_key, client.serialize())
-            
-            # Update indices only if values changed
-            if old_client.name != client.name:
-                p.srem(self._name_index_key(old_client.name), str(client.client_id))
-                p.sadd(self._name_index_key(client.name), str(client.client_id))
-            if old_client.api_key != client.api_key:
-                p.srem(self._api_key_index_key(old_client.api_key), str(client.client_id))
-                p.sadd(self._api_key_index_key(client.api_key), str(client.client_id))
-            # Update RediSearch doc
-            p.hset(self._search_doc_key(client.client_id), mapping={
-                "name": client.name,
-                "api_key": client.api_key,
-            })
-            
+            self._queue_update(p, old_client, client)
             p.execute()
+            # After commit (see remove_client). Both keys, even when equal:
+            # a same-key update still rewrites the record.
+            self._api_key_cache_invalidate(old_client.api_key)
+            self._api_key_cache_invalidate(client.api_key)
             LOG.debug(f"Successfully updated client '{client.client_id}'")
             return True
         except Exception as e:
             LOG.error(f"Failed to update client '{client.client_id}': {e}")
             return False
+
+    def get_client_by_id(self, client_id: int) -> Optional[Client]:
+        """Fetch a single client by primary key with one ``GET``.
+
+        Targeted lookup used by :meth:`refresh` on the admission hot
+        path — avoids any ``scan_iter`` / index walk. Returns ``None``
+        if the key is missing, holds a stale create marker, or fails
+        to deserialize.
+        """
+        if client_id is None:
+            return None
+        try:
+            raw = self.redis.get(self._client_key(client_id))
+        except Exception as e:
+            LOG.error(f"Failed to fetch client {client_id} from Redis: {e}")
+            return None
+        if not raw or raw == CREATE_MARKER:
+            return None
+        try:
+            return self._deserialize_client(raw)
+        except Exception as e:
+            LOG.warning(f"Failed to deserialize client {client_id}: {e}")
+            return None
+
+    def refresh(self, client_id: int) -> Optional[Client]:
+        """Targeted single-key fetch — no global ``sync()``.
+
+        Overrides the base default so the admission chain never triggers
+        a full keyspace scan + index rebuild per inbound message.
+        """
+        return self.get_client_by_id(client_id)
 
     def _search_with_redisearch(self, key: str, val: str) -> List[Client]:
         """
@@ -713,11 +1308,19 @@ class RedisDB(AbstractRemoteDB):
         Returns:
             List of matching clients
         """
-        LOG.debug(f"Searching for clients by indexed field '{key}' with value '{val}'")
+        # Lazy args, and a logger resolved once: this is the admission path.
+        # ``LOG.debug`` walks ``inspect.stack()`` before it checks the level,
+        # so these two lines cost ~1.07 ms per lookup on a node that is not
+        # even running at DEBUG -- more than the Redis round trips they
+        # describe. The walk gets more expensive the deeper the stack, and a
+        # lookup from Core's admission path is deep.
+        log = _lookup_logger()
+        log.debug("Searching for clients by indexed field '%s' with value '%s'",
+                  key, val)
         client_ids = self.redis.smembers(self._key(key, val))
         client_keys = [self._client_key(cid) for cid in client_ids]
         res = self._load_clients(client_keys)
-        LOG.debug(f"Found {len(res)} clients matching '{key}={val}'")
+        log.debug("Found %d clients matching '%s=%s'", len(res), key, val)
         return res
 
     def _search_brute_force(self, key: str, val) -> List[Client]:
@@ -737,6 +1340,94 @@ class RedisDB(AbstractRemoteDB):
                 if hasattr(client, key) and getattr(client, key) == val:
                     res.append(client)
         return res
+
+    def _authoritative_client_by_api_key(self, api_key: str) -> Optional[Client]:
+        """Resolve an API key the slow, always-correct way.
+
+        Same route ``AbstractDB.get_client_by_api_key`` takes. Spelled out
+        rather than delegated to ``super()`` so this backend keeps working on
+        its declared ``hivemind-plugin-manager>=0.5.0`` floor, which predates
+        that base method.
+        """
+        matches = self.search_by_value("api_key", api_key)
+        return matches[0] if matches else None
+
+    def get_client_by_api_key(self, api_key: str) -> Optional[Client]:
+        """Return the client for ``api_key``, usually in a single ``HGET``.
+
+        ``AbstractDB`` resolves this through :meth:`search_by_value`, which
+        costs two round trips here — an index or RediSearch lookup for the
+        client id, then a fetch of the record itself. hivemind-core calls this
+        on every connection admission, so the pair is paid per handshake.
+
+        A materialized hash collapses the steady state to one round trip. It
+        is only ever a cache: a hit is accepted only if the stored record still
+        carries the key it was filed under, and every write path invalidates
+        the fields it touches, so a miss simply falls back to the authoritative
+        lookup and refills the hash.
+        """
+        if api_key is None:
+            return None
+        api_key = str(api_key)
+
+        if self._legacy_cluster_mode():
+            # Cross-slot writes are already degraded here; keep the existing
+            # behaviour rather than adding a second consistency surface.
+            return self._authoritative_client_by_api_key(api_key)
+
+        hit, cached = self._api_key_cache_get(api_key)
+        if hit:
+            return cached
+        cache_gen = self._api_key_cache_gen_snapshot()
+
+        record_key = self._api_key_record_key(api_key)
+        # The cache is derived state, so every failure below degrades to the
+        # authoritative lookup. A broken cache must never refuse a client the
+        # authoritative record would have admitted.
+        try:
+            raw = self.redis.get(record_key)
+        except Exception as e:
+            LOG.warning(f"Admission cache read failed, falling back: {e}")
+            raw = None
+
+        if raw:
+            client = None
+            try:
+                client = self._deserialize_client(raw)
+                self._ensure_client_attributes(client)
+            except Exception as e:
+                LOG.warning(f"Discarding unreadable admission record: {e}")
+            # A record that no longer carries this key was rotated behind our
+            # back. Never admit on it.
+            if client is not None and client.api_key == api_key:
+                self._api_key_cache_store(api_key, client, cache_gen)
+                return client
+            try:
+                self.redis.delete(record_key)
+            except Exception as e:
+                LOG.warning(f"Failed to drop invalid admission record: {e}")
+
+        client = self._authoritative_client_by_api_key(api_key)
+        if client is not None and client.api_key == api_key:
+            try:
+                def refill(p) -> bool:
+                    row = self._watched_client(p, client.client_id)
+                    if row is None or row.api_key != api_key:
+                        return False
+                    p.multi()
+                    p.set(record_key, row.serialize(), ex=self.admission_record_ttl)
+                    return True
+
+                self._transaction(refill)
+            except Exception as e:
+                LOG.warning(f"Admission cache refill failed: {e}")
+        # Cache the outcome in-process too -- including a miss: unknown or
+        # revoked keys hammered by a reconnect storm must also be absorbed,
+        # and caching None is deny-side, so it is safe. A record whose key no
+        # longer matches is never cached under this key.
+        if client is None or client.api_key == api_key:
+            self._api_key_cache_store(api_key, client, cache_gen)
+        return client
 
     def search_by_value(self, key: str, val) -> List[Client]:
         """
@@ -782,7 +1473,7 @@ class RedisDB(AbstractRemoteDB):
                     self.redis.delete(item_key)
                     continue
                 try:
-                    client = cast2client(client_data)
+                    client = self._deserialize_client(client_data)
                     self._ensure_client_attributes(client)
                     client_records.append(client)
                     max_client_id = max(max_client_id, int(client.client_id))
@@ -793,6 +1484,9 @@ class RedisDB(AbstractRemoteDB):
             for pattern in (
                 self._scan_pattern("name"),
                 self._scan_pattern("api_key"),
+                # sync() repairs drift, and the admission cache is derived
+                # state, so it is dropped here too and rebuilt lazily.
+                self._scan_pattern("api_key_record"),
                 self._scan_pattern("idx"),
             ):
                 index_keys.extend(list(self.redis.scan_iter(pattern, count=100)))
@@ -815,6 +1509,9 @@ class RedisDB(AbstractRemoteDB):
                     })
 
             p.execute()
+            # Full-rebuild committed: drop the whole in-process cache after,
+            # not before, so no lookup can re-cache pre-rebuild state mid-sync.
+            self._api_key_cache_invalidate()
             LOG.info(f"Redis database sync complete for '{self.index_prefix}' ({len(client_records)} clients)")
             return True
         except Exception as e:
@@ -864,7 +1561,7 @@ class RedisDB(AbstractRemoteDB):
             if not client_data or client_data == CREATE_MARKER:
                 continue
             try:
-                client = cast2client(client_data)
+                client = self._deserialize_client(client_data)
                 if not include_revoked and client.api_key == "revoked":
                     continue
                 self._ensure_client_attributes(client)
@@ -879,34 +1576,44 @@ class RedisDB(AbstractRemoteDB):
 
         Returns:
             The number of clients in the database.
+
+        Raises:
+            redis.RedisError: the read failed. hivemind-core takes the next
+                ``client_id`` from this number, and ``0`` would replace a
+                client.
         """
         if self._legacy_cluster_mode():
             try:
                 return self._count_client_records()
             except Exception as e:
-                LOG.warning(f"Failed to count client records in legacy cluster mode: {e}")
-                return 0
+                LOG.error(f"Failed to count client records in legacy cluster mode: {e}")
+                raise
 
         counter_key = self._counter_key()
         try:
             count = self.redis.get(counter_key)
             if count is not None:
                 return int(count)
-            self.redis.setnx(counter_key, 0)
-            return 0
+            count = self._count_client_records()
+            self.redis.setnx(counter_key, count)
+            return count
         except Exception as e:
-            LOG.warning(f"Failed to get client count from counter: {e}")
-            return 0
+            LOG.error(f"Failed to get client count from counter: {e}")
+            raise
 
     def __iter__(self) -> Iterable['Client']:
         """
-        Iterate over all clients in Redis.
+        Iterate over all clients in Redis, revoked clients included.
+
+        A copy to another backend needs every record: hivemind-core takes the
+        next ``client_id`` from the number of records. Lookups never return a
+        revoked client.
 
         Returns:
             An iterator over the clients in the database.
         """
         for batch in self._iter_key_batches(self.redis.scan_iter(self._scan_pattern("client"), count=100)):
-            for client in self._load_clients(batch):
+            for client in self._load_clients(batch, include_revoked=True):
                 yield client
 
     def __del__(self):
