@@ -63,11 +63,15 @@ def note(db, i, who):
 
 
 def _worker(store, step, who, barrier, queue):
-    db = _open(store)
     results = []
-    for i in range(1, ROUNDS + 1):
-        barrier.wait(60)
-        results.append(step(db, i, who))
+    try:
+        db = _open(store)
+        for i in range(1, ROUNDS + 1):
+            barrier.wait(60)
+            results.append(step(db, i, who))
+    except Exception as e:
+        barrier.abort()
+        results = e
     queue.put((who, results))
 
 
@@ -82,6 +86,8 @@ def _together(store, first, second):
     results = dict(queue.get(timeout=120) for _ in processes)
     for process in processes:
         process.join(10)
+    for result in results.values():
+        assert isinstance(result, list), repr(result)
     return results["a"], results["b"], _open(store)
 
 
