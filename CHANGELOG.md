@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.0a1](https://github.com/JarbasHiveMind/hivemind-redis-database/tree/0.2.0a1) (2026-12-24)
+
+[Full Changelog](https://github.com/JarbasHiveMind/hivemind-redis-database/compare/0.1.3a1...0.2.0a1)
+
+**Merged pull requests:**
+
+- feat: keep the changes of two processes that write at the same time [\#68](https://github.com/JarbasHiveMind/hivemind-redis-database/pull/68) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+- docs: README, docs index, navigation and agent hints [\#65](https://github.com/JarbasHiveMind/hivemind-redis-database/pull/65) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.3a1](https://github.com/JarbasHiveMind/hivemind-redis-database/tree/0.1.3a1) (2026-12-23)
 
 [Full Changelog](https://github.com/JarbasHiveMind/hivemind-redis-database/compare/0.1.2a1...0.1.3a1)
