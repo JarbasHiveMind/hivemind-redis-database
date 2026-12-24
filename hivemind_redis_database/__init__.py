@@ -986,6 +986,8 @@ class RedisDB(AbstractRemoteDB):
         record and the index of the access key. The id is safe there too, but
         two inserts with one access key at the same time can both succeed.
         """
+        if client.api_key == "revoked":
+            raise ValueError("'revoked' is not an access key, it marks a revoked client")
         client = copy.copy(client)
         in_use = KeyInUseError(f"client '{client.name}' was not added: "
                                f"another client holds its access key")
