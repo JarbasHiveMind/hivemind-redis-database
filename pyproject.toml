@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "hivemind-redis-database"
 description = "Redis database plugin for HiveMind core with RediSearch support"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
     { name = "jarbasAi", email = "jarbasai@mailfence.com" }
@@ -15,7 +15,6 @@ keywords = ["hivemind", "redis", "database", "plugin"]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
