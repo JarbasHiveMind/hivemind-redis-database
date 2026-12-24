@@ -6,6 +6,8 @@ full authoritative resolution per client on the first storm after idle."""
 import unittest
 from unittest.mock import MagicMock, patch
 
+from hivemind_plugin_manager.database import Client
+
 
 def _db(**kwargs):
     from hivemind_redis_database import RedisDB
@@ -26,12 +28,12 @@ class TestAdmissionRecordTTL(unittest.TestCase):
     def test_refill_uses_configured_ttl(self):
         db = _db(admission_record_ttl=3600)
         db.redis.get.return_value = None
-        client = MagicMock()
-        client.api_key = "k1"
-        client.serialize.return_value = "{}"
+        client = Client(1, "k1")
+        pipe = db.redis.pipeline.return_value.__enter__.return_value
+        pipe.get.return_value = client.serialize()
         db._authoritative_client_by_api_key = lambda api_key: client
         db.get_client_by_api_key("k1")
-        _, kwargs = db.redis.set.call_args
+        _, kwargs = pipe.set.call_args
         self.assertEqual(kwargs.get("ex"), 3600)
 
     def test_validated_as_positive_integer(self):

@@ -32,7 +32,7 @@ A search by `name` or `api_key` uses RediSearch when the server has the module. 
 
 ## Writes of two processes
 
-`insert_item`, `replace_item_if_unchanged` and `touch_item` are safe when two processes write at the same time, on one machine or on more. Each one watches the keys that it reads (`WATCH`), and Redis refuses the write when another process changed one of them. The backend then reads again. `add_item` and `update_item` replace the whole record, so they can undo a change that another process made after the read.
+`insert_item`, `replace_item_if_unchanged` and `touch_item` are safe when two processes write at the same time, on one machine or on more. Each one watches the keys that it reads (`WATCH`), and Redis refuses the write when another process changed one of them. The backend then reads again. `remove_client` uses the same transaction. When the connection is lost, the method raises the error of redis-py. The change can be stored in that case, when only the answer was lost. `add_item` and `update_item` replace the whole record, so they can undo a change that another process made after the read.
 
 In legacy cluster mode, one part is weaker. See [Redis Cluster consistency](cluster_consistency.md#the-two-cluster-modes).
 

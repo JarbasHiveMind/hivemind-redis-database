@@ -48,6 +48,8 @@ def _mutation_harness(db):
     pipe = MagicMock()
     pipe.execute.side_effect = lambda: events.append("execute")
     db._pipeline = lambda: pipe
+    db.redis.pipeline.return_value.__enter__.return_value = pipe
+    pipe.get = db.redis.get
     real_invalidate = db._api_key_cache_invalidate
     db._api_key_cache_invalidate = lambda api_key=None: (
         events.append(("invalidate", api_key)),
@@ -172,7 +174,7 @@ class TestMutationInvalidation(unittest.TestCase):
         db = _db(ttl=10)
         events = _mutation_harness(db)
         db.redis.get.return_value = json.dumps(
-            {"name": "n", "api_key": "OLD", "metadata": {}}
+            {"client_id": 1, "name": "n", "api_key": "OLD", "metadata": {}}
         )
         self.assertTrue(db.remove_client("1"))
         self.assertEqual(events, ["execute", ("invalidate", "OLD")])

@@ -5,6 +5,7 @@ import os
 import uuid
 
 import pytest
+import redis
 from hivemind_plugin_manager.database import Client, KeyInUseError
 
 from hivemind_redis_database import RedisDB
@@ -224,3 +225,84 @@ def test_two_clients_can_be_revoked_with_a_replace(store):
         old = db.get_client_by_id(i)
         assert db.replace_item_if_unchanged(old, Client(i, "revoked"))
     assert [c.api_key for c in _open(store)] == ["revoked"] * 2
+
+
+# --- parts of the Redis backend
+
+def _after_the_next_read(monkeypatch, write):
+    """Call ``write`` when the next ``GET`` has its answer."""
+    get, pending = redis.Redis.get, [write]
+
+    def get_then_write(self, name):
+        answer = get(self, name)
+        if pending:
+            pending.pop()()
+        return answer
+
+    monkeypatch.setattr(redis.Redis, "get", get_then_write)
+
+
+def test_remove_client_sees_the_write_of_another_process(store, monkeypatch):
+    db, other = _open(store), _open(store)
+    db.insert_item(Client(0, "key"))
+
+    def write():
+        assert other.replace_item_if_unchanged(Client(1, "key"), Client(1, "new"))
+        assert other.get_client_by_api_key("new").client_id == 1
+
+    _after_the_next_read(monkeypatch, write)
+    assert db.remove_client("1")
+
+    for key in ("key", "new"):
+        assert _open(store).get_client_by_api_key(key) is None
+    assert db.insert_item(Client(0, "new")) == 2
+
+
+def test_the_admission_cache_gets_the_row_that_is_stored(store, monkeypatch):
+    db, other = _open(store), _open(store)
+    db.insert_item(Client(0, "key"))
+    look_up = db._authoritative_client_by_api_key
+
+    def look_up_then_write(key):
+        found = look_up(key)
+        assert other.remove_client("1")
+        return found
+
+    monkeypatch.setattr(db, "_authoritative_client_by_api_key", look_up_then_write)
+    db.get_client_by_api_key("key")
+
+    assert _open(store).get_client_by_api_key("key") is None
+
+
+@pytest.fixture
+def lose_the_answer(monkeypatch):
+    """Redis stores the transaction, and the connection ends before the answer."""
+    parse = redis.client.Pipeline.parse_response
+
+    def parse_then_lose(self, connection, command_name, **options):
+        answer = parse(self, connection, command_name, **options)
+        if command_name == "_" and isinstance(answer, list):
+            raise redis.ConnectionError("the answer is lost")
+        return answer
+
+    def lose():
+        monkeypatch.setattr(redis.client.Pipeline, "parse_response", parse_then_lose)
+
+    return lose
+
+
+def test_a_lost_answer_is_an_error_and_not_a_second_try(store, lose_the_answer):
+    db = _open(store)
+    db.insert_item(Client(0, "key"))
+    old = db.get_client_by_id(1)
+    new = copy.deepcopy(old)
+    new.name = "new"
+    lose_the_answer()
+
+    with pytest.raises(redis.ConnectionError):
+        db.insert_item(Client(0, "other"))
+    with pytest.raises(redis.ConnectionError):
+        db.replace_item_if_unchanged(old, new)
+    with pytest.raises(redis.ConnectionError):
+        db.touch_item(1, "key", 9.0)
+    assert [c.client_id for c in _open(store) if c.api_key == "other"] == [2]

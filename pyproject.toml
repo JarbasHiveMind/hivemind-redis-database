@@ -22,7 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-    "redis>=4.2.0",
+    # 6.1.0 adds WATCH and MULTI for a cluster
+    "redis>=6.1.0",
     "hiredis>=2.0.0",
     "hivemind-plugin-manager>=0.13.0a1,<1.0.0",
     "hivemind-bus-client>=0.4.4",

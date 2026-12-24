@@ -949,7 +949,8 @@ class RedisDB(AbstractRemoteDB):
         ``change`` watches the keys that it reads, calls ``multi()`` and then
         queues its writes. Redis refuses them when another writer changed a
         watched key, and ``change`` then runs again. It returns False to
-        write nothing.
+        write nothing. A lost connection raises. The write can be stored in
+        that case, when only the answer of Redis was lost.
         """
         for _ in range(TRANSACTION_ATTEMPTS):
             with self.redis.pipeline(transaction=True) as p:
@@ -958,8 +959,12 @@ class RedisDB(AbstractRemoteDB):
                         return False
                     p.execute()
                     return True
-                except redis.WatchError:
-                    continue
+                except redis.WatchError as e:
+                    # redis-py also raises this for a lost connection. The
+                    # write can be stored then, so it must not run again.
+                    error = e.__cause__ or e.__context__
+                    if isinstance(error, (redis.ConnectionError, redis.TimeoutError)):
+                        raise error
         raise RuntimeError(f"Redis refused a write {TRANSACTION_ATTEMPTS} times, "
                            f"because other writers changed the same client")
 
@@ -999,6 +1004,8 @@ class RedisDB(AbstractRemoteDB):
             client.client_id = highest + 1
             while not self.redis.set(self._client_key(client.client_id),
                                      client.serialize(), nx=True):
+                if self.redis.get(self._client_key(client.client_id)) == client.serialize():
+                    break  # redis-py sent it twice, and lost the first answer
                 client.client_id += 1
             return client.client_id
 
@@ -1100,47 +1107,51 @@ class RedisDB(AbstractRemoteDB):
         """
         try:
             item_key = self._client_key(client_id)
-            client_data = self.redis.get(item_key)
-            if not client_data:
-                LOG.warning(f"Client '{client_id}' not found for revocation")
-                return False
-
-            # Parse the serialized data (assuming JSON)
-            data = json.loads(client_data)
-            old_name = data.get('name', '')
-            old_api_key = data.get('api_key', '')
-
             # Keep only the id, which must not be used again. This is the
             # record that AbstractDB.delete_item writes for other backends.
             revoked = Client(client_id=int(client_id),
                              api_key="revoked").serialize()
 
             if self._legacy_cluster_mode():
+                # one key and no index, so this write needs no condition
+                if not self.redis.exists(item_key):
+                    LOG.warning(f"Client '{client_id}' not found for revocation")
+                    return False
                 self.redis.set(item_key, revoked)
                 LOG.info(f"Successfully revoked client '{client_id}' in legacy cluster mode")
                 return True
 
-            p = self._pipeline()
-            p.set(item_key, revoked)
+            row = None
 
-            # Update indices
-            p.srem(self._name_index_key(old_name), client_id)
-            p.srem(self._api_key_index_key(old_api_key), client_id)
-            p.sadd(self._api_key_index_key("revoked"), client_id)
-            # Update RediSearch doc
-            p.hset(self._search_doc_key(client_id), mapping={
-                "name": "",
-                "api_key": "revoked",
-            })
-            # Revocation must take effect on the next admission, not on the
-            # next sync: drop the cached record in the same transaction.
-            self._invalidate_api_key_records(old_api_key, writer=p)
+            def revoke(p) -> bool:
+                nonlocal row
+                row = self._watched_client(p, client_id)
+                if row is None:
+                    return False
+                p.multi()
+                p.set(item_key, revoked)
 
-            p.execute()
+                # Update indices
+                p.srem(self._name_index_key(row.name), client_id)
+                p.srem(self._api_key_index_key(row.api_key), client_id)
+                p.sadd(self._api_key_index_key("revoked"), client_id)
+                # Update RediSearch doc
+                p.hset(self._search_doc_key(client_id), mapping={
+                    "name": "",
+                    "api_key": "revoked",
+                })
+                # Revocation must take effect on the next admission, not on the
+                # next sync: drop the cached record in the same transaction.
+                self._invalidate_api_key_records(row.api_key, writer=p)
+                return True
+
+            if not self._transaction(revoke):
+                LOG.warning(f"Client '{client_id}' not found for revocation")
+                return False
             # After commit, never before: invalidating the in-process layer
             # pre-commit would let a concurrent lookup re-cache the
             # still-unrevoked value.
-            self._api_key_cache_invalidate(old_api_key)
+            self._api_key_cache_invalidate(row.api_key)
 
             LOG.info(f"Successfully revoked client '{client_id}'")
             return True
@@ -1399,8 +1410,15 @@ class RedisDB(AbstractRemoteDB):
         client = self._authoritative_client_by_api_key(api_key)
         if client is not None and client.api_key == api_key:
             try:
-                self.redis.set(record_key, client.serialize(),
-                               ex=self.admission_record_ttl)
+                def refill(p) -> bool:
+                    row = self._watched_client(p, client.client_id)
+                    if row is None or row.api_key != api_key:
+                        return False
+                    p.multi()
+                    p.set(record_key, row.serialize(), ex=self.admission_record_ttl)
+                    return True
+
+                self._transaction(refill)
             except Exception as e:
                 LOG.warning(f"Admission cache refill failed: {e}")
         # Cache the outcome in-process too -- including a miss: unknown or
