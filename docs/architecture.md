@@ -1,93 +1,64 @@
-# Architecture
+# Redis database architecture
+<!-- agent-hint
+covers: the key layout, the lookups, the caches, the schema migration and the methods
+source: hivemind_redis_database/__init__.py, hivemind_redis_database/migration.py, pyproject.toml
+generated: no
+verify: python3 -c 'import re,sys,json; import fakeredis,redis; S=fakeredis.FakeServer(); redis.StrictRedis=lambda *a,**k: fakeredis.FakeStrictRedis(server=S,decode_responses=True); t=open(sys.argv[1]).read(); [json.loads(b) for b in re.findall(r"^```json\n(.*?)^```",t,re.S|re.M)]; [exec(c,{}) for c in re.findall(r"^```python\n(.*?)^```",t,re.S|re.M)]' docs/architecture.md
+see: index.md
+-->
 
-## Class hierarchy
+`RedisDB` implements the `AbstractRemoteDB` contract of [hivemind-plugin-manager](https://github.com/JarbasHiveMind/hivemind-plugin-manager) on redis-py. Its entry point is `hivemind-redis-db-plugin` in the `hivemind.database` group.
 
-```
-hivemind_plugin_manager.database.AbstractDB   (abstract)
-        │
-        └─ hivemind_redis_database.RedisDB
-                │
-                ├─ redis.Redis (single-node mode)
-                └─ redis.cluster.RedisCluster (cluster mode)
-```
+## Keys
 
-`RedisDB` auto-detects single-node vs. cluster mode. It tries a `CLUSTER INFO`
-command after connecting. If the node reports `cluster_enabled:1`, `RedisDB`
-switches to `RedisCluster`.
+All keys start with `index_prefix`, and with `{tag}` after it when `cluster_hash_tag` is set.
 
-## Key schema
+| Key | Type | Content |
+| :--- | :--- | :--- |
+| `client:client:<id>` | string | The client record as JSON. It is the source of truth. |
+| `client:name:<name>` | set | Ids with this name. |
+| `client:api_key:<key>` | set | Ids with this access key. |
+| `client:idx:<id>` | hash | `name` and `api_key`, for RediSearch. |
+| `client:api_key_record:<key>` | string | Cached record for admission. It expires. |
+| `client:count` | string | Number of records, revoked ones included. |
+| `client:id_seq` | string | Sequence for a record that comes without an id. |
+| `client:schema_version` | string | Schema version of the namespace. |
 
-Each client record is stored as a set of keys under a configurable prefix
-(`index_prefix`, default `"client"`). In single-node mode:
+## Lookups
 
-| Key pattern | Type | Content |
-|---|---|---|
-| `<prefix>:client:<id>` | Hash | Full client record (all fields). |
-| `<prefix>:name:<name>` | String | `client_id` of the matching record. |
-| `<prefix>:api_key:<api_key>` | String | `client_id` of the matching record. |
-| `<prefix>:idx:<id>` | String | `"1"` (membership sentinel). |
-| `<prefix>:count` | String | Integer count of non-revoked clients. |
-| `<prefix>:id_seq` | String | Monotone ID sequence counter. |
+`get_client_by_id` reads one key. `get_client_by_api_key` reads the cached admission record. When there is none, it looks up the id, reads the record and writes the cache. Each add, update or revoke drops the cached record of the client. With `api_key_cache_ttl` above `0`, the process also keeps the result of a lookup in memory. Legacy cluster mode has neither cache, and it reads all records.
 
-### Cluster mode with `cluster_hash_tag`
-
-When `cluster_hash_tag` is set (recommended for new cluster deployments),
-all keys embed the tag in braces:
-
-```
-client:{clients}:client:1
-client:{clients}:name:alpha
-client:{clients}:api_key:alpha-key
-client:{clients}:idx:1
-client:{clients}:count
-client:{clients}:id_seq
-```
-
-The hash tag forces all keys into the same hash slot. This enables
-`RedisCluster.pipeline(transaction=True)` for atomic multi-key writes.
-
-## RediSearch acceleration
-
-When the RediSearch module is loaded (`MODULE LIST` returns a module named
-`search`), `RedisDB` creates a secondary FT index over the hash records. It
-uses `FT.SEARCH` for `search_by_value("name", ...)` and
-`search_by_value("api_key", ...)`.
-
-Without RediSearch, the backend falls back to Redis set-index lookups. Either
-way, search stays exact-match. RediSearch works as an accelerator, not for
-full-text or fuzzy queries.
-
-## sync()
-
-`sync()` rebuilds the derived keys (counters, set indexes, RediSearch hash
-documents) from the authoritative `<prefix>:client:<id>` hash records. It is
-a recovery tool, not a transaction boundary. Use it after interrupted writes
-or manual Redis changes.
+A search by `name` or `api_key` uses RediSearch when the server has the module. It uses the sets when the server has no module or RediSearch finds nothing. Both are exact matches. A search on another field reads all records, and so does each search in legacy cluster mode.
 
 ## Schema migration
 
-`hivemind-plugin-manager`'s `AbstractDB.migrate()` contract is implemented,
-but the Redis backend does not track a persistent schema version on disk
-(there is no SQLite `PRAGMA user_version` equivalent). Migrations happen at
-the application level.
+The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHEMA_VERSION`). At start, the backend moves `intent_blacklist` and `skill_blacklist` of an older record into `metadata` and removes `message_blacklist`. It then writes `client:schema_version`. It writes all of these in one transaction when the redis-py client supports one. In legacy cluster mode, this transaction fails with `CrossSlotTransactionError` when the keys are in more than one hash slot, and the backend does not start. A namespace with a higher version stops the backend with a `RuntimeError`.
 
-For Redis Cluster migrations (moving from the legacy untagged key layout to
-the `cluster_hash_tag` layout), use the provided CLI tool:
+## Methods
 
-```bash
-hivemind-redis-migrate-cluster \
-  --config ~/.config/hivemind-core/server.json \
-  --target-cluster-hash-tag clients
+| Method | Behaviour |
+| :--- | :--- |
+| `add_item(client)` | Stores a record. An id that exists is updated. Returns `False` and logs on an error. |
+| `update_item(client)` | Calls `add_item`. |
+| `update_client(client)` | Changes an existing record only. |
+| `delete_item(client)`, `remove_client(client_id)` | Revoke: the record keeps only the `client_id` and the access key `revoked`. |
+| `get_client_by_api_key`, `search_by_value` | Leave out revoked clients. |
+| Iteration | Gives each record, revoked ones included. |
+| `get_client_by_id`, `refresh` | Return a revoked record too. |
+| `len(db)` | Number of records, revoked ones included. Raises when the read fails. |
+| `sync()` | Builds indexes and counters again from the records. Returns `False` when it fails. |
+| `health_check()` | Pings the server. Returns `True` or `False`. |
+
+A backend of your own uses the same contract. See [Authoring a database backend plugin](https://github.com/JarbasHiveMind/hivemind-sqlite-database/blob/dev/docs/operations.md#authoring-a-database-backend-plugin).
+
+## Example
+
+```python
+from hivemind_redis_database import RedisDB
+
+db = RedisDB(index_prefix="example")
+print(db.health_check())
 ```
 
-See [cluster_consistency.md](cluster_consistency.md) for the full migration
-plan and rollback procedure.
-
-## Authoring a database backend plugin
-
-See [hivemind-sqlite-database: authoring a plugin](https://github.com/JarbasHiveMind/hivemind-sqlite-database/blob/dev/docs/operations.md#authoring-a-database-backend-plugin)
-for the `AbstractDB` contract and `pyproject.toml` entry-point registration pattern.
-The contract stays the same regardless of the storage technology underneath.
-
 ---
-[Home](../README.md) · [Configuration →](configuration.md)
+[← Cluster](cluster_consistency.md) · [Home](index.md)

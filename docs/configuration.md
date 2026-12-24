@@ -1,32 +1,15 @@
-# Configuration Reference
+# Configure the Redis database
+<!-- agent-hint
+covers: how to select the backend and which settings it takes
+source: hivemind_redis_database/__init__.py, hivemind_redis_database/migration.py, pyproject.toml
+generated: no
+verify: python3 -c 'import re,sys,json; import fakeredis,redis; S=fakeredis.FakeServer(); redis.StrictRedis=lambda *a,**k: fakeredis.FakeStrictRedis(server=S,decode_responses=True); t=open(sys.argv[1]).read(); [json.loads(b) for b in re.findall(r"^```json\n(.*?)^```",t,re.S|re.M)]; [exec(c,{}) for c in re.findall(r"^```python\n(.*?)^```",t,re.S|re.M)]' docs/configuration.md
+see: operations.md
+-->
 
-Pass all settings in the `hivemind-redis-db-plugin` block of
-`~/.config/hivemind-core/server.json`.
+This page tells you how to connect the backend to one Redis server, to a cluster and over TLS.
 
-| Setting | Default | Description |
-|---|---|---|
-| `name` | `"clients"` | HiveMind-core database contract field. |
-| `subfolder` | `"hivemind-core"` | HiveMind-core database contract field. Not used for Redis key naming. |
-| `host` | `"127.0.0.1"` | Redis host for single-node mode. |
-| `port` | `6379` | Redis port. |
-| `db` | `0` | Redis DB number (single-node only. Ignored in cluster mode). |
-| `username` | `"default"` | Redis ACL username. |
-| `password` | none | Redis password. |
-| `index_prefix` | `"client"` | Key namespace prefix used inside Redis. |
-| `cluster_nodes` | none | List of `{"host": ..., "port": ...}` dicts for Redis Cluster startup. Presence triggers cluster mode. |
-| `cluster_hash_tag` | none | Fixed hash tag for one-slot transactional writes. Recommended for new cluster deployments. |
-| `max_connections` | `50` | Redis connection pool size. Every client connect and every message does a DB round trip, so the default is sized for real load, not a smoke test; raise it further for large deployments. |
-| `retry_attempts` | `3` | Internal retry count for transient operations. |
-| `retry_delay` | `0.1` | Seconds between retry attempts. |
-| `use_ssl` | `false` | Enable TLS. |
-| `ssl` | none | Backward-compatible alias for `use_ssl`. Prefer `use_ssl` in new configs. |
-| `ssl_certfile` | none | Path to client certificate (mTLS). |
-| `ssl_keyfile` | none | Path to client key (mTLS). |
-| `ssl_ca_certs` | none | Path to CA bundle. |
-| `ssl_cert_reqs` | none | TLS verification mode: `"required"`, `"optional"`, or `"none"`. |
-| `ssl_check_hostname` | `true` | Hostname validation. Forced off when `ssl_cert_reqs="none"`. |
-
-## Single Redis
+## Example
 
 ```json
 {
@@ -34,41 +17,36 @@ Pass all settings in the `hivemind-redis-db-plugin` block of
     "module": "hivemind-redis-db-plugin",
     "hivemind-redis-db-plugin": {
       "name": "clients",
+      "subfolder": "hivemind-core",
       "host": "127.0.0.1",
-      "port": 6379,
-      "db": 1,
-      "password": "",
-      "index_prefix": "client",
-      "max_connections": 10
+      "port": 6379
     }
   }
 }
 ```
 
-## Redis Cluster (recommended mode)
+Put this block in `~/.config/hivemind-core/server.json`, then restart hivemind-core. `hpm set database hivemind-redis-db-plugin` sets `database.module` for you.
+
+## Redis Cluster
 
 ```json
 {
   "database": {
     "module": "hivemind-redis-db-plugin",
     "hivemind-redis-db-plugin": {
-      "name": "clients",
       "cluster_nodes": [
         {"host": "redis-node1", "port": 6379},
         {"host": "redis-node2", "port": 6379},
         {"host": "redis-node3", "port": 6379}
       ],
       "cluster_hash_tag": "clients",
-      "password": "your_password",
-      "index_prefix": "client",
-      "max_connections": 20
+      "password": "your_password"
     }
   }
 }
 ```
 
-Omit `cluster_hash_tag` to keep the legacy untagged key layout during a
-transitional period. See [cluster_consistency.md](cluster_consistency.md).
+The backend uses cluster mode when you give `cluster_nodes`, or when the server at `host` reports that it is a cluster. Set `cluster_hash_tag` on a cluster that holds no records. Read [Cluster](cluster_consistency.md) before you add it to a cluster that holds records.
 
 ## TLS
 
@@ -77,19 +55,44 @@ transitional period. See [cluster_consistency.md](cluster_consistency.md).
   "database": {
     "module": "hivemind-redis-db-plugin",
     "hivemind-redis-db-plugin": {
-      "name": "clients",
       "host": "redis.example.com",
       "port": 6380,
       "use_ssl": true,
       "ssl_certfile": "/path/to/client.crt",
       "ssl_keyfile": "/path/to/client.key",
-      "ssl_ca_certs": "/path/to/ca.crt",
-      "ssl_cert_reqs": "required",
-      "ssl_check_hostname": true
+      "ssl_ca_certs": "/path/to/ca.crt"
     }
   }
 }
 ```
 
+## Settings
+
+| Setting | Default | Effect |
+| :--- | :--- | :--- |
+| `name` | `"clients"` | A field of the hivemind-core database contract. It does not change the keys. |
+| `subfolder` | `"hivemind-core"` | A field of the contract. It does not change the keys. |
+| `index_prefix` | `"client"` | The prefix of all Redis keys. |
+| `host` | `"127.0.0.1"` | Redis host. |
+| `port` | `6379` | Redis port. |
+| `db` | `0` | Database number. A cluster ignores it. |
+| `username` | `"default"` | Redis ACL user. |
+| `password` | none | Redis password. |
+| `cluster_nodes` | none | List of `{"host": ..., "port": ...}` start nodes. |
+| `cluster_hash_tag` | none | Puts all keys in one cluster slot. It cannot contain `{` or `}`. |
+| `max_connections` | `50` | Size of the connection pool. |
+| `retry_attempts` | `3` | Retries after a connection error or a timeout. |
+| `retry_delay` | `0.1` | Base of the exponential wait between retries, in seconds. |
+| `use_ssl` | `false` | Use TLS. |
+| `ssl` | none | Another name for `use_ssl`. It wins when you set it. |
+| `ssl_certfile`, `ssl_keyfile`, `ssl_ca_certs` | none | Client certificate, client key and CA file. |
+| `ssl_cert_reqs` | `"required"` | `"required"`, `"optional"` or `"none"`. |
+| `ssl_check_hostname` | `true` | Check the host name. `ssl_cert_reqs="none"` turns it off. |
+| `admission_record_ttl` | `60` | Life of a cached admission record in Redis, in seconds. |
+| `api_key_cache_ttl` | `0.0` | Life of the in-process cache, in seconds. `0` turns it off. |
+| `api_key_cache_size` | `2048` | Entries in the in-process cache. |
+
+A value out of range raises `ValueError` at start.
+
 ---
-[← Architecture](architecture.md) · [Home](../README.md) · [Cluster Consistency →](cluster_consistency.md)
+[Home](index.md) · [Operations →](operations.md)
