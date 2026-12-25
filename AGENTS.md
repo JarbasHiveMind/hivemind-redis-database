@@ -11,6 +11,8 @@ hivemind-plugin-manager. The entry point is `hivemind-redis-db-plugin` in the
 - `hivemind_redis_database/migration.py`: the `hivemind-redis-migrate-cluster` command.
 - `hivemind_redis_database/version.py`: written by the release workflow. Do not edit.
 - `tests/`: unit tests on fake clients. `tests/e2e/`: tests with hivemind-core.
+  `tests/test_two_writers.py` needs a Redis server, `REDIS_HOST` and `REDIS_PORT`.
+  Without `REDIS_HOST` it is skipped. `two-writers.yml` runs it.
 - `docs/`: `index.md`, `configuration.md`, `operations.md`, `cluster_consistency.md`, `architecture.md`.
 
 ## Set up and test
@@ -32,7 +34,10 @@ through `lint.yml`.
 - `get_client_by_api_key` runs on each connection. A cache error falls back to
   the record. It never admits a client that the record does not admit.
 - A cached admission record counts only when its `api_key` equals the key of the
-  lookup. Each write drops the records that it changes.
+  lookup. Each write of a client drops the records that it changes, except
+  `touch_item` and the schema migration. `touch_item` changes only `last_seen`,
+  so the `last_seen` of a cached record can be old. Read the client by id to get
+  the stored value.
 - Build keys with `_key()` and its helpers. Never put an access key or a name in
   a `SCAN` pattern.
 - Legacy cluster mode has no multi-key transaction and no admission cache.

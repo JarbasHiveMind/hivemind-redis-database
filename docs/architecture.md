@@ -32,13 +32,13 @@ A search by `name` or `api_key` uses RediSearch when the server has the module. 
 
 ## Writes of two processes
 
-`insert_item`, `replace_item_if_unchanged` and `touch_item` are safe when two processes write at the same time, on one machine or on more. Each one watches the keys that it reads (`WATCH`), and Redis refuses the write when another process changed one of them. The backend then reads again. When the connection is lost, the method raises the error of redis-py. The change can be stored in that case, when only the answer was lost. `remove_client` uses the same transaction, but it returns `False` when the connection is lost. The revoke can be stored in that case too, so call it again until it returns `True`. `add_item` and `update_item` replace the whole record, so they can undo a change that another process made after the read.
+`insert_item`, `replace_item_if_unchanged` and `touch_item` are safe when two processes write at the same time, on one machine or on more. Each one watches the keys that it reads (`WATCH`), and Redis refuses the write when another process changed one of them. The backend then reads again. When the connection is lost, the method raises the error of redis-py. The change can be stored in that case, when only the answer was lost. `remove_client` uses the same transaction, but it returns `False` when the connection is lost. The revoke can be stored in that case too, so call it again when the connection is back. It also returns `False` when no record has this id. `add_item` and `update_item` replace the whole record, so they can undo a change that another process made after the read.
 
 In legacy cluster mode, one part is weaker. See [Redis Cluster consistency](cluster_consistency.md#the-two-cluster-modes).
 
 ## Schema migration
 
-The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHEMA_VERSION`). At start, the backend moves `intent_blacklist` and `skill_blacklist` of an older record into `metadata` and removes `message_blacklist`. It then writes `client:schema_version`. It writes all of these in one transaction when the redis-py client supports one. In legacy cluster mode, this transaction fails with `CrossSlotTransactionError` when the keys are in more than one hash slot, and the backend does not start. A namespace with a higher version stops the backend with a `RuntimeError`.
+The schema version that hivemind-plugin-manager defines is `2` (`AbstractDB.SCHEMA_VERSION`). At start, the backend moves `intent_blacklist` and `skill_blacklist` of an older record into `metadata` and removes `message_blacklist`. It then writes `client:schema_version`. It writes all of these in one transaction. In legacy cluster mode, this transaction fails with `CrossSlotTransactionError` when the keys are in more than one hash slot, and the backend does not start. A namespace with a higher version stops the backend with a `RuntimeError`.
 
 ## Methods
 
