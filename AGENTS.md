@@ -34,9 +34,10 @@ through `lint.yml`.
 - `get_client_by_api_key` runs on each connection. A cache error falls back to
   the record. It never admits a client that the record does not admit.
 - A cached admission record counts only when its `api_key` equals the key of the
-  lookup. Each write except `touch_item` drops the records that it
-  changes. `touch_item` changes only `last_seen`, which no reader takes from the
-  cache.
+  lookup. Each write of a client drops the records that it changes, except
+  `touch_item` and the schema migration. `touch_item` changes only `last_seen`,
+  so the `last_seen` of a cached record can be old. Read the client by id to get
+  the stored value.
 - Build keys with `_key()` and its helpers. Never put an access key or a name in
   a `SCAN` pattern.
 - Legacy cluster mode has no multi-key transaction and no admission cache.
